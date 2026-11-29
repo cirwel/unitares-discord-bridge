@@ -84,6 +84,17 @@ and a display handle is not a valid `agent_id` for `get_governance_metrics`.
 Without the operator token the per-agent fallback cannot read anything and
 the bridge logs how many rows were redacted.
 
+### Reading #alerts from an agent
+
+Alerts are embeds, which can't be copied or forwarded from a phone, and the
+agent bots read only message text. When the operator asks an agent about "the
+latest alert", the agent runs `scripts/read-alerts` (`--limit N`, `--since 2h`)
+instead of asking for a paste. It sends one GET with the bridge's own token,
+read from this checkout's `.env` and never from the caller's environment.
+It reads only the configured guild's `#alerts` (or `BRIDGE_ALERTS_CHANNEL_ID`)
+and prints each alert fenced and labelled as data, because findings quote
+agent-authored text. It starts, posts and acknowledges nothing.
+
 ### Delivery retries
 
 The event and WebSocket feeds share one send loop design

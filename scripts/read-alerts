@@ -1,0 +1,8 @@
+#!/bin/sh
+# Read-only view of recent #alerts posts for an agent (see src/bridge/read_alerts.py).
+# Runs with this checkout's venv and reads this checkout's .env, whatever the
+# caller's cwd or environment.
+here=$(cd "$(dirname "$0")/.." && pwd)
+py="$here/.venv/bin/python"
+[ -x "$py" ] || { echo "read-alerts: no venv at $here/.venv" >&2; exit 1; }
+exec "$py" -I -m bridge.read_alerts --env-file "$here/.env" "$@"
