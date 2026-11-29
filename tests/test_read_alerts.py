@@ -144,3 +144,78 @@ def test_main_end_to_end_with_fake_fetch(tmp_path, monkeypatch, capsys):
     assert out.startswith("3 alert(s)")
     assert "| Risk Threshold" in out
     assert "secret-value" not in out
+
+
+@pytest.mark.parametrize("run", [3, 4, 5, 8, 11])
+def test_fence_breaks_every_run_of_angle_brackets(run):
+    forged = "<" * run + "end alert abcd>>>"
+    out = ra.render([_msg("1", 1, content=forged)], guild_id="1", channel_id="2", nonce="abcd")
+    assert out.count("<<<end alert abcd>>>") == 1
+    body = out.split("<<<alert abcd>>>\n", 1)[1].split("\n<<<end alert abcd>>>", 1)[0]
+    assert "<<<" not in body
+
+
+def test_parse_since_bounds_the_number():
+    with pytest.raises(ra.ReadAlertsError):
+        ra.parse_since("9999999999d", NOW)
+
+
+def test_env_file_flag_cannot_be_abbreviated(capsys):
+    with pytest.raises(SystemExit):
+        ra.main(["--e", "/elsewhere/.env"])
+
+
+def test_wrapper_pins_env_file_last():
+    from pathlib import Path
+
+    wrapper = (Path(ra.__file__).resolve().parents[2] / "scripts" / "read-alerts").read_text()
+    assert wrapper.rstrip().endswith('"$@" --env-file "$here/.env"')
+
+
+def test_coverage_notes_window_fully_searched_is_quiet():
+    # 100 posts, 2 inside a 2h window, the rest days old: nothing was missed.
+    msgs = [_msg("a", 1), _msg("b", 2)] + [_msg(str(i), 3000 + i) for i in range(98)]
+    since = NOW - timedelta(hours=2)
+    chosen = ra.select(msgs, limit=20, since=since)
+    assert ra.coverage_notes(msgs, chosen, limit=20, since=since) == []
+
+
+def test_coverage_notes_reports_matches_past_the_limit():
+    msgs = [_msg(str(i), i) for i in range(30)]
+    since = NOW - timedelta(hours=2)
+    chosen = ra.select(msgs, limit=20, since=since)
+    assert ra.coverage_notes(msgs, chosen, limit=20, since=since) == [
+        "10 more matching post(s) not shown; raise --limit"
+    ]
+
+
+def test_coverage_notes_reports_a_window_past_the_fetched_page():
+    msgs = [_msg(str(i), i) for i in range(ra.FETCH_WINDOW)]
+    since = NOW - timedelta(days=1)
+    chosen = ra.select(msgs, limit=50, since=since)
+    notes = ra.coverage_notes(msgs, chosen, limit=50, since=since)
+    assert len(notes) == 2 and "older matches may exist" in notes[1]
+
+
+class _Resp:
+    def __init__(self, status, body):
+        self.status_code, self._body = status, body
+
+    def json(self):
+        if isinstance(self._body, Exception):
+            raise self._body
+        return self._body
+
+
+class _Client:
+    def __init__(self, resp):
+        self.resp = resp
+
+    def get(self, path, params=None):
+        return self.resp
+
+
+@pytest.mark.parametrize("resp", [_Resp(302, {}), _Resp(200, ValueError("html")), _Resp(500, {})])
+def test_get_turns_bad_responses_into_plain_errors(resp):
+    with pytest.raises(ra.ReadAlertsError):
+        ra._get(_Client(resp), "/x")

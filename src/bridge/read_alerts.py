@@ -58,7 +58,10 @@ def load_settings(env_file: Path) -> dict[str, str]:
 
     if not env_file.is_file():
         raise ReadAlertsError(f"bridge env file not found: {env_file}")
-    values = {k: (v or "").strip() for k, v in dotenv_values(env_file).items()}
+    try:
+        values = {k: (v or "").strip() for k, v in dotenv_values(env_file).items()}
+    except OSError as exc:
+        raise ReadAlertsError(f"cannot read {env_file}: {type(exc).__name__}") from None
     if not values.get("DISCORD_BOT_TOKEN"):
         raise ReadAlertsError(f"DISCORD_BOT_TOKEN is not set in {env_file}")
     if not re.fullmatch(r"\d+", values.get("DISCORD_GUILD_ID", "")):
@@ -68,7 +71,7 @@ def load_settings(env_file: Path) -> dict[str, str]:
 
 def parse_since(raw: str, now: datetime) -> datetime:
     """``90m`` / ``2h`` / ``1d`` before *now*."""
-    m = re.fullmatch(r"\s*(\d+)\s*([mhd])\s*", raw or "")
+    m = re.fullmatch(r"\s*(\d{1,6})\s*([mhd])\s*", raw or "")
     if not m:
         raise ReadAlertsError(f"--since wants a number and m/h/d, like 30m or 2h; got {raw!r}")
     n, unit = int(m.group(1)), m.group(2)
@@ -152,9 +155,10 @@ def _body(msg: dict) -> list[str]:
 
 
 def _fence(line: str) -> str:
-    # Every line is prefixed, and any "<<<" is broken, so no line of alert
-    # text can pass for a marker and close the fence early.
-    return "| " + line.replace("<<<", "<< <")
+    # Every line is prefixed, and every run of "<" is broken into pairs, so no
+    # line of alert text can pass for a marker and close the fence early. (One
+    # replace("<<<", "<< <") pass is not enough: "<<<<<" comes out "<< <<<".)
+    return "| " + re.sub(r"<{3,}", lambda m: " ".join(re.findall("<{1,2}", m.group())), line)
 
 
 def _clip(value: Any, limit: int = MAX_TEXT) -> str:
@@ -186,9 +190,12 @@ def _get(client, path: str, **params) -> Any:
         raise ReadAlertsError(f"Discord unreachable: {type(exc).__name__}") from None
     if resp.status_code in (401, 403):
         raise ReadAlertsError(f"Discord refused the bridge token ({resp.status_code}) for {path}")
-    if resp.status_code >= 400:
+    if resp.status_code != 200:
         raise ReadAlertsError(f"Discord returned {resp.status_code} for {path}")
-    return resp.json()
+    try:
+        return resp.json()
+    except ValueError:
+        raise ReadAlertsError(f"Discord returned a non-JSON body for {path}") from None
 
 
 def fetch(settings: dict[str, str]) -> tuple[str, list[dict]]:
@@ -200,7 +207,9 @@ def fetch(settings: dict[str, str]) -> tuple[str, list[dict]]:
         "User-Agent": "DiscordBot (https://github.com/cirwel/unitares-discord-bridge, read-alerts)",
     }
     guild = settings["DISCORD_GUILD_ID"]
-    with httpx.Client(base_url=API, headers=headers, timeout=15) as client:
+    # trust_env=False: the caller's HTTPS_PROXY / SSL_CERT_FILE must not route
+    # the bridge token through someone else's proxy or trust store.
+    with httpx.Client(base_url=API, headers=headers, timeout=15, trust_env=False) as client:
         channel = pick_channel(
             _get(client, f"/guilds/{guild}/channels"),
             settings.get("BRIDGE_ALERTS_CHANNEL_ID", ""),
@@ -210,7 +219,9 @@ def fetch(settings: dict[str, str]) -> tuple[str, list[dict]]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="read-alerts", description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(
+        prog="read-alerts", description=__doc__.split("\n\n")[0], allow_abbrev=False
+    )
     parser.add_argument("--limit", type=int, help="how many alerts (default 3, or 20 with --since)")
     parser.add_argument("--since", help="only alerts newer than this, like 30m, 2h or 1d")
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help=argparse.SUPPRESS)
@@ -228,10 +239,27 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     chosen = select(messages, limit=limit, since=since)
     print(render(chosen, guild_id=settings["DISCORD_GUILD_ID"], channel_id=cid))
-    if since is not None and len(messages) >= FETCH_WINDOW and len(chosen) < limit:
-        oldest = _timestamp(messages[-1]).isoformat(timespec="seconds")
-        print(f"\n(only the newest {FETCH_WINDOW} posts were searched; oldest is {oldest})")
+    for note in coverage_notes(messages, chosen, limit=limit, since=since):
+        print(f"\n({note})")
     return 0
+
+
+def coverage_notes(
+    messages: list[dict], chosen: list[dict], *, limit: int, since: datetime | None
+) -> list[str]:
+    """What the output may have left out: more matches than --limit, or a
+    --since window reaching past the one page that was fetched."""
+    notes = []
+    matching = len(messages) if since is None else sum(_timestamp(m) >= since for m in messages)
+    if matching > len(chosen):
+        notes.append(f"{matching - len(chosen)} more matching post(s) not shown; raise --limit")
+    if since is not None and len(messages) >= FETCH_WINDOW and _timestamp(messages[-1]) >= since:
+        oldest = _timestamp(messages[-1]).isoformat(timespec="seconds")
+        notes.append(
+            f"only the newest {FETCH_WINDOW} posts were searched and all are inside --since;"
+            f" older matches may exist (oldest searched is {oldest})"
+        )
+    return notes
 
 
 if __name__ == "__main__":

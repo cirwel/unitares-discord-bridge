@@ -5,4 +5,5 @@
 here=$(cd "$(dirname "$0")/.." && pwd)
 py="$here/.venv/bin/python"
 [ -x "$py" ] || { echo "read-alerts: no venv at $here/.venv" >&2; exit 1; }
-exec "$py" -I -m bridge.read_alerts --env-file "$here/.env" "$@"
+# --env-file goes last so a caller cannot point it elsewhere (last one wins).
+exec "$py" -I -m bridge.read_alerts "$@" --env-file "$here/.env"
