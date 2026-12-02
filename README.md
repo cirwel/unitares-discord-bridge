@@ -89,11 +89,22 @@ the bridge logs how many rows were redacted.
 Alerts are embeds, which can't be copied or forwarded from a phone, and the
 agent bots read only message text. When the operator asks an agent about "the
 latest alert", the agent runs `scripts/read-alerts` (`--limit N`, `--since 2h`)
-instead of asking for a paste. It sends one GET with the bridge's own token,
+instead of asking for a paste. It sends only GETs, with the bridge's own token,
 read from this checkout's `.env` and never from the caller's environment.
-It reads only the configured guild's `#alerts` (or `BRIDGE_ALERTS_CHANNEL_ID`)
-and prints each alert fenced and labelled as data, because findings quote
-agent-authored text. It starts, posts and acknowledges nothing.
+It reads only the configured guild's `#alerts` (or `BRIDGE_ALERTS_CHANNEL_ID`),
+keeps only posts the bridge bot made itself, and prints each alert fenced and
+labelled as data, because findings quote agent-authored text. It starts, posts
+and acknowledges nothing. The bridge bot needs Read Message History in
+`#alerts`; without it Discord returns no posts, and the script says it cannot
+tell that apart from an empty channel.
+
+The script runs this checkout's own virtualenv, `.venv/bin/python`, not
+whatever `python` the caller has, so create it once in the checkout:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e .
+```
 
 ### Delivery retries
 

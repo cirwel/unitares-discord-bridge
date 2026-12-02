@@ -2,7 +2,8 @@
 # Read-only view of recent #alerts posts for an agent (see src/bridge/read_alerts.py).
 # Runs with this checkout's venv and reads this checkout's .env, whatever the
 # caller's cwd or environment.
-here=$(cd "$(dirname "$0")/.." && pwd)
+# CDPATH cleared so cd cannot jump elsewhere or print the directory it chose.
+here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 1
 py="$here/.venv/bin/python"
 [ -x "$py" ] || { echo "read-alerts: no venv at $here/.venv" >&2; exit 1; }
 # --env-file goes last so a caller cannot point it elsewhere (last one wins).

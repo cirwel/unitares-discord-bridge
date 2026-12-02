@@ -7,11 +7,16 @@ import pytest
 from bridge import read_alerts as ra
 
 NOW = datetime(2026, 11, 29, 14, 0, tzinfo=timezone.utc)
+BRIDGE = "100"
 
 
 def _msg(mid: str, minutes_ago: int, **extra) -> dict:
     ts = (NOW - timedelta(minutes=minutes_ago)).isoformat()
     return {"id": mid, "timestamp": ts, "content": "", "embeds": [], **extra}
+
+
+def _alert(mid: str, minutes_ago: int, title: str = "Alert", **extra) -> dict:
+    return _msg(mid, minutes_ago, author={"id": BRIDGE, "bot": True}, embeds=[{"title": title}], **extra)
 
 
 def test_settings_come_from_the_env_file_not_the_process_environment(tmp_path, monkeypatch):
@@ -22,6 +27,16 @@ def test_settings_come_from_the_env_file_not_the_process_environment(tmp_path, m
     settings = ra.load_settings(env)
     assert settings["DISCORD_BOT_TOKEN"] == "bridge-token"
     assert settings["DISCORD_GUILD_ID"] == "123"
+
+
+def test_env_file_values_are_not_interpolated_from_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_TOKEN", "agent-bot-token")
+    monkeypatch.setenv("AGENT_GUILD", "999")
+    env = tmp_path / ".env"
+    env.write_text("DISCORD_BOT_TOKEN=${AGENT_TOKEN}\nDISCORD_GUILD_ID=123\nBRIDGE_ALERTS_CHANNEL_ID=${AGENT_GUILD}\n")
+    settings = ra.load_settings(env)
+    assert settings["DISCORD_BOT_TOKEN"] == "${AGENT_TOKEN}"
+    assert settings["BRIDGE_ALERTS_CHANNEL_ID"] == "${AGENT_GUILD}"
 
 
 def test_missing_token_is_a_plain_error_without_the_value(tmp_path):
@@ -91,11 +106,11 @@ def test_render_includes_embed_text_link_and_seen_state():
             "fields": [{"name": "Agent", "value": "vigil"}],
             "footer": {"text": "severity high"},
         }],
-        reactions=[{"emoji": {"name": "✅"}, "count": 1}],
+        reactions=[{"emoji": {"name": "✅"}, "count": 1, "me": False}],
     )
     out = ra.render([msg], guild_id="1", channel_id="2", nonce="abcd")
     assert "https://discord.com/channels/1/2/42" in out
-    assert "[✅ seen]" in out
+    assert "[✅ by others]" in out
     assert "| Sentinel Finding · sentinel_lease_starved" in out
     assert "| Agent: vigil" in out
     assert "| severity high" in out
@@ -137,13 +152,64 @@ def test_main_reports_errors_without_traceback(tmp_path, capsys):
 def test_main_end_to_end_with_fake_fetch(tmp_path, monkeypatch, capsys):
     env = tmp_path / ".env"
     env.write_text("DISCORD_BOT_TOKEN=secret-value\nDISCORD_GUILD_ID=123\n")
-    msgs = [_msg("9", 1, embeds=[{"title": "Risk Threshold"}]), _msg("8", 2), _msg("7", 3), _msg("6", 4)]
-    monkeypatch.setattr(ra, "fetch", lambda settings: ("55", msgs))
+    msgs = [_alert("9", 1, "Risk Threshold"), _alert("8", 2), _alert("7", 3), _alert("6", 4)]
+    monkeypatch.setattr(ra, "fetch", lambda settings: ("55", BRIDGE, msgs))
     assert ra.main(["--env-file", str(env)]) == 0
     out = capsys.readouterr().out
     assert out.startswith("3 alert(s)")
     assert "| Risk Threshold" in out
     assert "secret-value" not in out
+
+
+def test_main_skips_an_operator_note_newer_than_the_latest_alert(tmp_path, monkeypatch, capsys):
+    env = tmp_path / ".env"
+    env.write_text("DISCORD_BOT_TOKEN=t\nDISCORD_GUILD_ID=123\n")
+    note = _msg("10", 0, author={"id": "7"}, content="looking into this now")
+    msgs = [note, _alert("9", 1, "Risk Threshold"), _alert("8", 2)]
+    monkeypatch.setattr(ra, "fetch", lambda settings: ("55", BRIDGE, msgs))
+    assert ra.main(["--env-file", str(env), "--limit", "1"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("1 alert(s)")
+    assert "| Risk Threshold" in out
+    assert "looking into this now" not in out
+    assert "skipped 1 post(s) the bridge bot did not make" in out
+    assert "1 more matching alert(s) not shown" in out
+
+
+def test_main_empty_page_does_not_claim_there_are_no_alerts(tmp_path, monkeypatch, capsys):
+    env = tmp_path / ".env"
+    env.write_text("DISCORD_BOT_TOKEN=t\nDISCORD_GUILD_ID=123\n")
+    monkeypatch.setattr(ra, "fetch", lambda settings: ("55", BRIDGE, []))
+    assert ra.main(["--env-file", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert "Read Message History" in out
+    assert "does not show that there are no alerts" in out
+
+
+def test_bridge_alerts_keeps_only_the_bridges_own_embeds():
+    msgs = [
+        _alert("5", 1),
+        _msg("4", 2, author={"id": "7"}, embeds=[{"title": "lookalike from another bot"}]),
+        _msg("3", 3, author={"id": BRIDGE}, content="text only"),
+        _msg("2", 4),
+        _alert("1", 5),
+    ]
+    assert [m["id"] for m in ra.bridge_alerts(msgs, BRIDGE)] == ["5", "1"]
+
+
+@pytest.mark.parametrize(
+    "reaction,tagged",
+    [
+        ({"emoji": {"name": "✅"}, "count": 1, "me": True}, False),  # the bridge's own
+        ({"emoji": {"name": "✅"}, "count": 2, "me": True}, True),
+        ({"emoji": {"name": "✅"}, "count": 1, "me": False}, True),
+        ({"emoji": {"name": "✅"}, "count": 0}, False),
+        ({"emoji": {"name": "👀"}, "count": 3, "me": False}, False),
+    ],
+)
+def test_seen_ignores_the_bridges_own_reaction(reaction, tagged):
+    out = ra.render([_alert("1", 1, reactions=[reaction])], guild_id="1", channel_id="2", nonce="n")
+    assert ("[✅ by others]" in out.split("<<<alert n>>>")[0].splitlines()[-1]) is tagged
 
 
 @pytest.mark.parametrize("run", [3, 4, 5, 8, 11])
@@ -174,26 +240,26 @@ def test_wrapper_pins_env_file_last():
 
 def test_coverage_notes_window_fully_searched_is_quiet():
     # 100 posts, 2 inside a 2h window, the rest days old: nothing was missed.
-    msgs = [_msg("a", 1), _msg("b", 2)] + [_msg(str(i), 3000 + i) for i in range(98)]
+    msgs = [_alert("a", 1), _alert("b", 2)] + [_alert(str(i), 3000 + i) for i in range(98)]
     since = NOW - timedelta(hours=2)
     chosen = ra.select(msgs, limit=20, since=since)
-    assert ra.coverage_notes(msgs, chosen, limit=20, since=since) == []
+    assert ra.coverage_notes(msgs, msgs, chosen, limit=20, since=since) == []
 
 
 def test_coverage_notes_reports_matches_past_the_limit():
-    msgs = [_msg(str(i), i) for i in range(30)]
+    msgs = [_alert(str(i), i) for i in range(30)]
     since = NOW - timedelta(hours=2)
     chosen = ra.select(msgs, limit=20, since=since)
-    assert ra.coverage_notes(msgs, chosen, limit=20, since=since) == [
-        "10 more matching post(s) not shown; raise --limit"
+    assert ra.coverage_notes(msgs, msgs, chosen, limit=20, since=since) == [
+        "10 more matching alert(s) not shown; raise --limit"
     ]
 
 
 def test_coverage_notes_reports_a_window_past_the_fetched_page():
-    msgs = [_msg(str(i), i) for i in range(ra.FETCH_WINDOW)]
+    msgs = [_alert(str(i), i) for i in range(ra.FETCH_WINDOW)]
     since = NOW - timedelta(days=1)
     chosen = ra.select(msgs, limit=50, since=since)
-    notes = ra.coverage_notes(msgs, chosen, limit=50, since=since)
+    notes = ra.coverage_notes(msgs, msgs, chosen, limit=50, since=since)
     assert len(notes) == 2 and "older matches may exist" in notes[1]
 
 
@@ -219,3 +285,71 @@ class _Client:
 def test_get_turns_bad_responses_into_plain_errors(resp):
     with pytest.raises(ra.ReadAlertsError):
         ra._get(_Client(resp), "/x")
+
+
+class _RoutedClient:
+    """Stands in for httpx.Client in fetch(): answers by path, records calls."""
+
+    def __init__(self, routes, calls):
+        self.routes, self.calls = routes, calls
+
+    def __call__(self, **kwargs):
+        self.kwargs = kwargs
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get(self, path, params=None):
+        self.calls.append(path)
+        return _Resp(200, self.routes[path])
+
+
+def test_fetch_reads_the_bridge_identity_then_the_alerts_channel(monkeypatch):
+    import httpx
+
+    calls: list[str] = []
+    routes = {
+        "/users/@me": {"id": BRIDGE},
+        "/guilds/123/channels": [{"id": "55", "type": 0, "name": "alerts"}],
+        "/channels/55/messages": [_alert("1", 1)],
+    }
+    fake = _RoutedClient(routes, calls)
+    monkeypatch.setattr(httpx, "Client", fake)
+    cid, bridge_id, page = ra.fetch({"DISCORD_BOT_TOKEN": "t", "DISCORD_GUILD_ID": "123"})
+    assert (cid, bridge_id, [m["id"] for m in page]) == ("55", BRIDGE, ["1"])
+    assert calls == list(routes)
+    assert fake.kwargs["trust_env"] is False
+
+
+def test_fetch_refuses_without_a_bridge_identity(monkeypatch):
+    import httpx
+
+    monkeypatch.setattr(httpx, "Client", _RoutedClient({"/users/@me": {}}, []))
+    with pytest.raises(ra.ReadAlertsError, match="which user"):
+        ra.fetch({"DISCORD_BOT_TOKEN": "t", "DISCORD_GUILD_ID": "123"})
+
+
+def test_wrapper_ignores_cdpath(tmp_path):
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    # A copy of the wrapper in a checkout with no venv, run by a relative path
+    # while CDPATH offers a decoy with its own scripts/ directory.
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(Path(ra.__file__).resolve().parents[2] / "scripts" / "read-alerts", repo / "scripts")
+    (tmp_path / "decoy" / "scripts").mkdir(parents=True)
+    result = subprocess.run(
+        ["sh", "scripts/read-alerts"],
+        cwd=repo,
+        env={"PATH": "/usr/bin:/bin", "CDPATH": str(tmp_path / "decoy")},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert result.stderr.strip() == f"read-alerts: no venv at {repo.resolve()}/.venv"
