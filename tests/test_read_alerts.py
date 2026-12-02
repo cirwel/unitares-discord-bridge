@@ -391,3 +391,27 @@ def test_pick_channel_accepts_an_announcement_alerts_channel():
 def test_parse_since_out_of_range_is_a_plain_error():
     with pytest.raises(ra.ReadAlertsError, match="before year 1"):
         ra.parse_since("999999d", NOW)
+
+
+def test_a_full_length_self_iteration_summary_is_not_clipped():
+    summary = "s" * 1499 + "E"  # iterations.py allows 1,500 characters
+    out = ra.render([_msg("1", 1, embeds=[{"description": summary}])], guild_id="1", channel_id="2", nonce="n")
+    assert f"| {summary}" in out
+    assert "…" not in out
+
+
+def test_render_shows_the_event_time_when_it_differs_from_the_post_time():
+    event = (NOW - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+    late = _msg("1", 5, embeds=[{"title": "Risk Threshold", "timestamp": event}])
+    out = ra.render([late], guild_id="1", channel_id="2", nonce="n")
+    header = out.split("<<<alert n>>>")[0].splitlines()[-1]
+    assert header.startswith((NOW - timedelta(minutes=5)).isoformat(timespec="seconds"))
+    assert f"(event {(NOW - timedelta(minutes=30)).isoformat(timespec='seconds')})" in header
+
+
+def test_render_omits_the_event_time_when_it_matches_or_is_unreadable():
+    posted = (NOW - timedelta(minutes=5)).isoformat()
+    for stamp in (posted, "not a time"):
+        msg = _msg("1", 5, embeds=[{"title": "x", "timestamp": stamp}])
+        out = ra.render([msg], guild_id="1", channel_id="2", nonce="n")
+        assert "(event " not in out.split("<<<alert n>>>")[0].splitlines()[-1]
