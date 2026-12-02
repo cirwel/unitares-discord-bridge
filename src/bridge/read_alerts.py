@@ -47,6 +47,7 @@ MAX_LIMIT = 50
 MAX_TEXT = 1000
 DEFAULT_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 _TEXT_CHANNEL = 0
+_ANNOUNCEMENT_CHANNEL = 5  # a text channel a Community guild converted; the bridge still posts there
 _CATEGORY = 4
 _SEEN = "✅"
 
@@ -80,7 +81,10 @@ def parse_since(raw: str, now: datetime) -> datetime:
         raise ReadAlertsError(f"--since wants a number and m/h/d, like 30m or 2h; got {raw!r}")
     n, unit = int(m.group(1)), m.group(2)
     delta = {"m": timedelta(minutes=n), "h": timedelta(hours=n), "d": timedelta(days=n)}[unit]
-    return now - delta
+    try:
+        return now - delta
+    except OverflowError:
+        raise ReadAlertsError(f"--since {raw.strip()} reaches before year 1") from None
 
 
 def pick_channel(channels: Iterable[dict], override: str = "") -> dict:
@@ -95,7 +99,11 @@ def pick_channel(channels: Iterable[dict], override: str = "") -> dict:
             if str(ch.get("id")) == override:
                 return ch
         raise ReadAlertsError(f"BRIDGE_ALERTS_CHANNEL_ID {override} is not a channel in this guild")
-    named = [c for c in channels if c.get("type") == _TEXT_CHANNEL and c.get("name") == "alerts"]
+    named = [
+        c
+        for c in channels
+        if c.get("type") in (_TEXT_CHANNEL, _ANNOUNCEMENT_CHANNEL) and c.get("name") == "alerts"
+    ]
     if len(named) > 1:
         categories = {
             str(c.get("id")): c.get("name") for c in channels if c.get("type") == _CATEGORY
@@ -173,10 +181,17 @@ def _body(msg: dict) -> list[str]:
     return text.splitlines()
 
 
+# C0/C1 controls (tab kept), DEL, and bidi overrides/isolates: shown as
+# escapes so a terminal cannot be told to move the cursor, erase the "| "
+# prefix or the warning, or reorder what is displayed.
+_UNPRINTABLE = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
 def _fence(line: str) -> str:
     # Every line is prefixed, and every run of "<" is broken into pairs, so no
     # line of alert text can pass for a marker and close the fence early. (One
     # replace("<<<", "<< <") pass is not enough: "<<<<<" comes out "<< <<<".)
+    line = _UNPRINTABLE.sub(lambda m: f"\\u{ord(m.group()):04x}", line)
     return "| " + re.sub(r"<{3,}", lambda m: " ".join(re.findall("<{1,2}", m.group())), line)
 
 
@@ -305,7 +320,14 @@ def coverage_notes(
     matching = len(alerts) if since is None else sum(_timestamp(m) >= since for m in alerts)
     if matching > len(chosen):
         notes.append(f"{matching - len(chosen)} more matching alert(s) not shown; raise --limit")
-    if since is not None and len(page) >= FETCH_WINDOW and _timestamp(page[-1]) >= since:
+    page_full = len(page) >= FETCH_WINDOW
+    if page_full and since is None and len(chosen) < limit:
+        oldest = _timestamp(page[-1]).isoformat(timespec="seconds")
+        notes.append(
+            f"only the newest {FETCH_WINDOW} posts were searched and they held fewer than"
+            f" --limit alerts; older alerts may exist (oldest searched is {oldest})"
+        )
+    if page_full and since is not None and _timestamp(page[-1]) >= since:
         oldest = _timestamp(page[-1]).isoformat(timespec="seconds")
         notes.append(
             f"only the newest {FETCH_WINDOW} posts were searched and all are inside --since;"

@@ -333,23 +333,61 @@ def test_fetch_refuses_without_a_bridge_identity(monkeypatch):
         ra.fetch({"DISCORD_BOT_TOKEN": "t", "DISCORD_GUILD_ID": "123"})
 
 
-def test_wrapper_ignores_cdpath(tmp_path):
+def test_wrapper_ignores_cdpath_and_the_callers_path(tmp_path):
     import shutil
     import subprocess
     from pathlib import Path
 
     # A copy of the wrapper in a checkout with no venv, run by a relative path
-    # while CDPATH offers a decoy with its own scripts/ directory.
+    # while CDPATH offers a decoy with its own scripts/ directory and PATH
+    # offers a dirname that points at the decoy.
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(Path(ra.__file__).resolve().parents[2] / "scripts" / "read-alerts", repo / "scripts")
-    (tmp_path / "decoy" / "scripts").mkdir(parents=True)
+    decoy = tmp_path / "decoy"
+    (decoy / "scripts").mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "dirname").write_text(f"#!/bin/sh\necho {decoy}/scripts\n")
+    (bin_dir / "dirname").chmod(0o755)
     result = subprocess.run(
-        ["sh", "scripts/read-alerts"],
+        ["/bin/sh", "scripts/read-alerts"],
         cwd=repo,
-        env={"PATH": "/usr/bin:/bin", "CDPATH": str(tmp_path / "decoy")},
+        env={"PATH": str(bin_dir), "CDPATH": str(decoy)},
         capture_output=True,
         text=True,
     )
     assert result.returncode == 1
     assert result.stderr.strip() == f"read-alerts: no venv at {repo.resolve()}/.venv"
+
+
+def test_fence_escapes_terminal_control_characters():
+    hostile = "\x1b[2K\x1b[1Aok\x07 \u202eevil\x00"
+    out = ra.render([_alert("1", 1, title=hostile)], guild_id="1", channel_id="2", nonce="n")
+    assert "\x1b" not in out and "\x07" not in out and "\u202e" not in out and "\x00" not in out
+    assert "| \\u001b[2K\\u001b[1Aok\\u0007 \\u202eevil\\u0000" in out
+    assert "\t" in ra._fence("a\tb")
+
+
+def test_coverage_notes_full_page_short_of_the_limit_says_so():
+    # 100 posts, only 1 from the bridge: older alerts may sit past the page.
+    page = [_alert("a", 1)] + [_msg(str(i), 2 + i, author={"id": "7"}) for i in range(99)]
+    alerts = ra.bridge_alerts(page, BRIDGE)
+    chosen = ra.select(alerts, limit=3, since=None)
+    notes = ra.coverage_notes(page, alerts, chosen, limit=3, since=None)
+    assert any("older alerts may exist" in n for n in notes)
+
+
+def test_coverage_notes_short_page_was_the_whole_channel():
+    page = [_alert("a", 1)]
+    assert ra.coverage_notes(page, page, page, limit=3, since=None) == []
+
+
+def test_pick_channel_accepts_an_announcement_alerts_channel():
+    chans = [{"id": "2", "type": 5, "name": "alerts"}, {"id": "3", "type": 2, "name": "alerts"}]
+    assert ra.pick_channel(chans)["id"] == "2"
+
+
+def test_parse_since_out_of_range_is_a_plain_error():
+    with pytest.raises(ra.ReadAlertsError, match="before year 1"):
+        ra.parse_since("999999d", NOW)
