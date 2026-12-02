@@ -415,3 +415,19 @@ def test_render_omits_the_event_time_when_it_matches_or_is_unreadable():
         msg = _msg("1", 5, embeds=[{"title": "x", "timestamp": stamp}])
         out = ra.render([msg], guild_id="1", channel_id="2", nonce="n")
         assert "(event " not in out.split("<<<alert n>>>")[0].splitlines()[-1]
+
+
+@pytest.mark.parametrize(
+    "marks",
+    [
+        {"type": 20, "interaction_metadata": {"id": "5", "type": 2}},  # what Discord sends today
+        {"type": 20},
+        {"type": 23},
+        {"type": 0, "interaction_metadata": {"id": "5", "type": 2}},
+        {"type": 0, "interaction": {"id": "5", "type": 2, "name": "status"}},  # deprecated field
+    ],
+)
+def test_bridge_alerts_skips_its_own_slash_command_replies(marks):
+    status_reply = _alert("9", 0, "Fleet status", **marks)
+    recovery = _alert("8", 1, "Lumen self-iteration restored", type=19)  # a reply, still an alert
+    assert [m["id"] for m in ra.bridge_alerts([status_reply, recovery, _alert("7", 2)], BRIDGE)] == ["8", "7"]

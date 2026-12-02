@@ -124,13 +124,32 @@ def bridge_alerts(messages: list[dict], bridge_id: str) -> list[dict]:
 
     Every alert the bridge sends is an embed from its own bot user, so a post
     by anyone else (an operator note, another bot) is not an alert, and
-    neither is a bridge post with no embed.
+    neither is a bridge post with no embed, nor the bridge's public answer to
+    a slash command someone ran in the channel (``/status`` and the like).
     """
     return [
         m
         for m in messages
-        if str((m.get("author") or {}).get("id", "")) == bridge_id and m.get("embeds")
+        if str((m.get("author") or {}).get("id", "")) == bridge_id
+        and m.get("embeds")
+        and not _is_command_reply(m)
     ]
+
+
+# Discord message types for replies to an application command: CHAT_INPUT_COMMAND
+# (slash commands) and CONTEXT_MENU_COMMAND.
+_COMMAND_REPLY_TYPES = (20, 23)
+
+
+def _is_command_reply(msg: dict) -> bool:
+    """True for a reply to an interaction. ``interaction_metadata`` is the
+    current field Discord sets on such messages; the deprecated ``interaction``
+    and the message type are checked too, so either one alone is enough."""
+    return bool(
+        msg.get("interaction_metadata")
+        or msg.get("interaction")
+        or msg.get("type") in _COMMAND_REPLY_TYPES
+    )
 
 
 def select(messages: list[dict], *, limit: int, since: datetime | None) -> list[dict]:
