@@ -14,6 +14,8 @@ assignments. No new channel or resident is needed.
 | #lumen-sensors | One live "Lumen Environment" card (edited in place, kept across restarts, re-posted near the bottom when it scrolls out of the last few messages), offline/recovery transitions, and Lumen's own drift-oscillation / trajectory-adjustment chatter | This is still the existing Lumen outage destination; do not assume all Lumen outages appear in #alerts. |
 | #lumen-iterations | Read-only proposal/review/canary attention | A post or reaction is not a signed review or permission to deploy. |
 
+When an operator asks an agent about `#alerts`, `scripts/read-alerts` (`--limit N`, `--since 2h`) reads the channel directly with the bridge's own `.env` credentials (scanning up to 10 pages / 1,000 posts via Discord's `before` cursor, linking recovery replies to their parent outage post, and honouring `BRIDGE_ACK_EMOJI` when reporting seen reactions) without posting or acknowledging anything.
+
 ## What is deliberately not posted
 
 These are receipted to governance as `bridge.suppressed` (with a reason) and
@@ -79,7 +81,7 @@ title followed by a second, complete resident message.
 - **Human review requested:** follow the existing review route. An emoji cannot
   approve a proposal, resume an agent, or authorize a production change.
 
-Use ✅ to mean **seen**, not **fixed**. Resolution needs evidence that the named
+Use ✅ (or your configured `BRIDGE_ACK_EMOJI`) to mean **seen**, not **fixed**. Resolution needs evidence that the named
 failure was corrected, with the responsible owner and repair/deployment receipt.
 The bridge records acknowledgements when governance is reachable; historical
 misclassified receipts are not rewritten. Critical routing now produces matching

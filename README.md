@@ -92,11 +92,14 @@ latest alert", the agent runs `scripts/read-alerts` (`--limit N`, `--since 2h`)
 instead of asking for a paste. It sends only GETs, with the bridge's own token,
 read from this checkout's `.env` and never from the caller's environment.
 It reads only the configured guild's `#alerts` (or `BRIDGE_ALERTS_CHANNEL_ID`),
-keeps only posts the bridge bot made itself, and prints each alert fenced and
-labelled as data, because findings quote agent-authored text. It starts, posts
-and acknowledges nothing. The bridge bot needs Read Message History in
-`#alerts`; without it Discord returns no posts, and the script says it cannot
-tell that apart from an empty channel.
+follows Discord's `before` cursor across up to 10 pages (1,000 posts) when
+needed, keeps only posts the bridge bot made itself, links reply alerts (such
+as Lumen self-iteration recovery notices) to the parent post they close,
+honours `BRIDGE_ACK_EMOJI` (default `✅`) when marking posts seen by others,
+and prints each alert fenced and labelled as data, because findings quote
+agent-authored text. It starts, posts and acknowledges nothing. The bridge bot
+needs Read Message History in `#alerts`; without it Discord returns no posts,
+and the script says it cannot tell that apart from an empty channel.
 
 The script runs this checkout's own virtualenv, `.venv/bin/python`, not
 whatever `python` the caller has, so create it once in the checkout:
