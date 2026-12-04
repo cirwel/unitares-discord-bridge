@@ -153,7 +153,7 @@ def test_main_end_to_end_with_fake_fetch(tmp_path, monkeypatch, capsys):
     env = tmp_path / ".env"
     env.write_text("DISCORD_BOT_TOKEN=secret-value\nDISCORD_GUILD_ID=123\n")
     msgs = [_alert("9", 1, "Risk Threshold"), _alert("8", 2), _alert("7", 3), _alert("6", 4)]
-    monkeypatch.setattr(ra, "fetch", lambda settings: ("55", BRIDGE, msgs))
+    monkeypatch.setattr(ra, "fetch", lambda settings, **_: ("55", BRIDGE, msgs))
     assert ra.main(["--env-file", str(env)]) == 0
     out = capsys.readouterr().out
     assert out.startswith("3 alert(s)")
@@ -166,7 +166,7 @@ def test_main_skips_an_operator_note_newer_than_the_latest_alert(tmp_path, monke
     env.write_text("DISCORD_BOT_TOKEN=t\nDISCORD_GUILD_ID=123\n")
     note = _msg("10", 0, author={"id": "7"}, content="looking into this now")
     msgs = [note, _alert("9", 1, "Risk Threshold"), _alert("8", 2)]
-    monkeypatch.setattr(ra, "fetch", lambda settings: ("55", BRIDGE, msgs))
+    monkeypatch.setattr(ra, "fetch", lambda settings, **_: ("55", BRIDGE, msgs))
     assert ra.main(["--env-file", str(env), "--limit", "1"]) == 0
     out = capsys.readouterr().out
     assert out.startswith("1 alert(s)")
@@ -179,7 +179,7 @@ def test_main_skips_an_operator_note_newer_than_the_latest_alert(tmp_path, monke
 def test_main_empty_page_does_not_claim_there_are_no_alerts(tmp_path, monkeypatch, capsys):
     env = tmp_path / ".env"
     env.write_text("DISCORD_BOT_TOKEN=t\nDISCORD_GUILD_ID=123\n")
-    monkeypatch.setattr(ra, "fetch", lambda settings: ("55", BRIDGE, []))
+    monkeypatch.setattr(ra, "fetch", lambda settings, **_: ("55", BRIDGE, []))
     assert ra.main(["--env-file", str(env)]) == 0
     out = capsys.readouterr().out
     assert "Read Message History" in out
@@ -255,12 +255,14 @@ def test_coverage_notes_reports_matches_past_the_limit():
     ]
 
 
-def test_coverage_notes_reports_a_window_past_the_fetched_page():
-    msgs = [_alert(str(i), i) for i in range(ra.FETCH_WINDOW)]
+def test_coverage_notes_reports_a_window_past_the_fetched_pages():
+    msgs = [_alert(str(i), i) for i in range(ra.MAX_PAGES * ra.FETCH_WINDOW)]
     since = NOW - timedelta(days=1)
     chosen = ra.select(msgs, limit=50, since=since)
     notes = ra.coverage_notes(msgs, msgs, chosen, limit=50, since=since)
-    assert len(notes) == 2 and "older matches may exist" in notes[1]
+    assert len(notes) == 2
+    assert f"newest {ra.MAX_PAGES * ra.FETCH_WINDOW} posts ({ra.MAX_PAGES} pages)" in notes[1]
+    assert "older matches may exist" in notes[1]
 
 
 class _Resp:
@@ -369,13 +371,17 @@ def test_fence_escapes_terminal_control_characters():
     assert "\t" in ra._fence("a\tb")
 
 
-def test_coverage_notes_full_page_short_of_the_limit_says_so():
-    # 100 posts, only 1 from the bridge: older alerts may sit past the page.
-    page = [_alert("a", 1)] + [_msg(str(i), 2 + i, author={"id": "7"}) for i in range(99)]
+def test_coverage_notes_full_window_short_of_the_limit_says_so():
+    # MAX_PAGES full pages, only 1 alert from the bridge: older alerts may sit past the cap.
+    total = ra.MAX_PAGES * ra.FETCH_WINDOW
+    page = [_alert("a", 1)] + [_msg(str(i), 2 + i, author={"id": "7"}) for i in range(total - 1)]
     alerts = ra.bridge_alerts(page, BRIDGE)
     chosen = ra.select(alerts, limit=3, since=None)
     notes = ra.coverage_notes(page, alerts, chosen, limit=3, since=None)
-    assert any("older alerts may exist" in n for n in notes)
+    assert any(
+        f"newest {total} posts ({ra.MAX_PAGES} pages)" in n and "older alerts may exist" in n
+        for n in notes
+    )
 
 
 def test_coverage_notes_short_page_was_the_whole_channel():
@@ -431,3 +437,362 @@ def test_bridge_alerts_skips_its_own_slash_command_replies(marks):
     status_reply = _alert("9", 0, "Fleet status", **marks)
     recovery = _alert("8", 1, "Lumen self-iteration restored", type=19)  # a reply, still an alert
     assert [m["id"] for m in ra.bridge_alerts([status_reply, recovery, _alert("7", 2)], BRIDGE)] == ["8", "7"]
+
+
+class _PagedClient:
+    """httpx.Client stand-in that dispatches /messages by the ``before`` cursor."""
+
+    def __init__(self, pages_by_before: dict[str | None, list[dict]], calls: list[tuple[str, dict | None]]):
+        self.pages_by_before = pages_by_before
+        self.calls = calls
+
+    def __call__(self, **kwargs):
+        self.kwargs = kwargs
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get(self, path, params=None):
+        self.calls.append((path, dict(params) if params else None))
+        if path == "/users/@me":
+            return _Resp(200, {"id": BRIDGE})
+        if path == "/guilds/123/channels":
+            return _Resp(200, [{"id": "55", "type": 0, "name": "alerts"}])
+        if path == "/channels/55/messages":
+            cursor = (params or {}).get("before")
+            return _Resp(200, self.pages_by_before[cursor])
+        raise AssertionError(f"unexpected path: {path}")
+
+
+def test_fetch_follows_before_cursor_across_pages_until_limit_is_met(monkeypatch):
+    import httpx
+
+    page1 = [_alert("p1-0", 1, "Newest")] + [
+        _msg(f"p1-{i}", 1 + i, author={"id": "7"}) for i in range(1, ra.FETCH_WINDOW)
+    ]
+    page2 = (
+        [_msg("p2-0", 105, author={"id": "7"}), _alert("p2-1", 106, "Older 1"), _alert("p2-2", 107, "Older 2")]
+        + [_msg(f"p2-{i}", 107 + i, author={"id": "7"}) for i in range(3, ra.FETCH_WINDOW)]
+    )
+    calls: list[tuple[str, dict | None]] = []
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        _PagedClient({None: page1, "p1-99": page2, "p2-99": [_alert("p3-0", 300)]}, calls),
+    )
+    cid, bridge_id, msgs = ra.fetch(
+        {"DISCORD_BOT_TOKEN": "t", "DISCORD_GUILD_ID": "123"}, limit=3, since=None
+    )
+    assert (cid, bridge_id) == ("55", BRIDGE)
+    msg_calls = [params for path, params in calls if path == "/channels/55/messages"]
+    assert msg_calls == [
+        {"limit": ra.FETCH_WINDOW},
+        {"limit": ra.FETCH_WINDOW, "before": "p1-99"},
+    ]
+    alerts = ra.bridge_alerts(msgs, bridge_id)
+    assert [m["id"] for m in ra.select(alerts, limit=3, since=None)] == ["p1-0", "p2-1", "p2-2"]
+
+
+def test_fetch_reaches_unseen_alerts_on_page_two_past_seen_alerts_on_page_one(monkeypatch):
+    import httpx
+
+    seen_on_p1 = _alert(
+        "p1-0",
+        1,
+        "Seen alert",
+        reactions=[{"emoji": {"name": "✅"}, "count": 1, "me": False}],
+    )
+    page1 = [seen_on_p1] + [
+        _msg(f"p1-{i}", 1 + i, author={"id": "7"}) for i in range(1, ra.FETCH_WINDOW)
+    ]
+    unseen_on_p2 = _alert("p2-0", 120, "Unseen alert on page 2")
+    page2 = [unseen_on_p2]
+    monkeypatch.setattr(httpx, "Client", _PagedClient({None: page1, "p1-99": page2}, []))
+    _, bridge_id, msgs = ra.fetch(
+        {"DISCORD_BOT_TOKEN": "t", "DISCORD_GUILD_ID": "123"}, limit=3, since=None
+    )
+    chosen = ra.select(ra.bridge_alerts(msgs, bridge_id), limit=3, since=None)
+    out = ra.render(chosen, guild_id="123", channel_id="55", nonce="n")
+    assert "[✅ by others] https://discord.com/channels/123/55/p1-0" in out
+    assert "https://discord.com/channels/123/55/p2-0" in out
+    assert "| Unseen alert on page 2" in out
+
+
+def test_fetch_stops_early_when_oldest_message_crosses_since_cutoff(monkeypatch):
+    import httpx
+
+    since = NOW - timedelta(hours=2)
+    # Page 1 is all within the last 50 minutes (< 2h), even though it already holds > 20 alerts.
+    page1 = [_alert(f"p1-{i}", i) for i in range(ra.FETCH_WINDOW)]
+    # Page 2 crosses past 2h (up to 199 minutes ago), so Page 3 must not be fetched.
+    page2 = [_alert(f"p2-{i}", 100 + i) for i in range(ra.FETCH_WINDOW)]
+    calls: list[tuple[str, dict | None]] = []
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        _PagedClient({None: page1, "p1-99": page2, "p2-99": [_alert("p3-0", 300)]}, calls),
+    )
+    _, _, msgs = ra.fetch(
+        {"DISCORD_BOT_TOKEN": "t", "DISCORD_GUILD_ID": "123"}, limit=20, since=since
+    )
+    msg_calls = [params for path, params in calls if path == "/channels/55/messages"]
+    assert msg_calls == [
+        {"limit": ra.FETCH_WINDOW},
+        {"limit": ra.FETCH_WINDOW, "before": "p1-99"},
+    ]
+    assert len(msgs) == 2 * ra.FETCH_WINDOW
+
+
+def test_fetch_stops_on_empty_second_page_without_claiming_truncation(monkeypatch):
+    import httpx
+
+    # Channel has exactly 100 messages total: Page 1 has 100 posts (1 alert), Page 2 is [].
+    page1 = [_alert("p1-0", 1)] + [
+        _msg(f"p1-{i}", 1 + i, author={"id": "7"}) for i in range(1, ra.FETCH_WINDOW)
+    ]
+    calls: list[tuple[str, dict | None]] = []
+    monkeypatch.setattr(httpx, "Client", _PagedClient({None: page1, "p1-99": []}, calls))
+    _, bridge_id, msgs = ra.fetch(
+        {"DISCORD_BOT_TOKEN": "t", "DISCORD_GUILD_ID": "123"}, limit=3, since=None
+    )
+    assert len([p for path, p in calls if path == "/channels/55/messages"]) == 2
+    alerts = ra.bridge_alerts(msgs, bridge_id)
+    chosen = ra.select(alerts, limit=3, since=None)
+    notes = ra.coverage_notes(msgs, alerts, chosen, limit=3, since=None)
+    assert not any("older alerts may exist" in n for n in notes)
+
+
+def test_fetch_respects_max_pages_and_reports_exhausted_pages_end_to_end(tmp_path, monkeypatch, capsys):
+    import httpx
+
+    monkeypatch.setattr(ra, "MAX_PAGES", 3)
+    pages: dict[str | None, list[dict]] = {}
+    cursor: str | None = None
+    for p in range(4):
+        batch = [
+            _alert(f"p{p}-0", p * 100 + 1, f"Alert {p}")
+            if p == 0
+            else _msg(f"p{p}-0", p * 100 + 1, author={"id": "7"})
+        ] + [
+            _msg(f"p{p}-{i}", p * 100 + 1 + i, author={"id": "7"})
+            for i in range(1, ra.FETCH_WINDOW)
+        ]
+        pages[cursor] = batch
+        cursor = batch[-1]["id"]
+    calls: list[tuple[str, dict | None]] = []
+    monkeypatch.setattr(httpx, "Client", _PagedClient(pages, calls))
+    env = tmp_path / ".env"
+    env.write_text("DISCORD_BOT_TOKEN=t\nDISCORD_GUILD_ID=123\n")
+    assert ra.main(["--env-file", str(env), "--limit", "5"]) == 0
+    out = capsys.readouterr().out
+    assert len([p for path, p in calls if path == "/channels/55/messages"]) == 3
+    assert "only the newest 300 posts (3 pages) were searched and they held fewer than --limit alerts" in out
+
+
+def test_coverage_notes_singular_page_label_when_max_pages_is_one():
+    page = [_alert("a", 1)] + [_msg(str(i), 2 + i, author={"id": "7"}) for i in range(ra.FETCH_WINDOW - 1)]
+    alerts = ra.bridge_alerts(page, BRIDGE)
+    chosen = ra.select(alerts, limit=3, since=None)
+    notes = ra.coverage_notes(page, alerts, chosen, limit=3, since=None, max_pages=1)
+    assert any("only the newest 100 posts (1 page) were searched" in n for n in notes)
+
+
+def test_render_links_recovery_reply_to_parent_alert_and_fences_parent_summary():
+    parent = {
+        "id": "41",
+        "embeds": [
+            {
+                "title": "Lumen self-iteration attention unavailable",
+                "description": "The Discord bridge got no response from Anima's attention projection on two consecutive polls.",
+                "fields": [{"name": "Cause", "value": "no response from Anima (ConnectError)"}],
+            }
+        ],
+    }
+    recovery = _msg(
+        "42",
+        1,
+        author={"id": BRIDGE, "bot": True},
+        type=19,
+        embeds=[
+            {
+                "title": "Lumen self-iteration attention restored",
+                "description": "The server-derived attention projection is readable again. The outage notice was open for about 12 min.",
+            }
+        ],
+        message_reference={"guild_id": "1", "channel_id": "2", "message_id": "41"},
+        referenced_message=parent,
+    )
+    out = ra.render([recovery], guild_id="1", channel_id="2", nonce="abcd")
+    header = out.split("<<<alert abcd>>>")[0].splitlines()[-1]
+    assert "https://discord.com/channels/1/2/42 (reply to https://discord.com/channels/1/2/41)" in header
+    assert "| Replying to: Lumen self-iteration attention unavailable — " in out
+    assert "Cause: no response from Anima (ConnectError)" in out
+
+
+def test_main_resolves_parent_alert_from_fetched_history_when_discord_omits_referenced_message(
+    tmp_path, monkeypatch, capsys
+):
+    env = tmp_path / ".env"
+    env.write_text("DISCORD_BOT_TOKEN=t\nDISCORD_GUILD_ID=123\n")
+    outage = _alert("41", 15, "Lumen self-iteration attention unavailable")
+    # Discord bulk history may omit referenced_message without meaning deletion.
+    recovery = _alert(
+        "42",
+        1,
+        "Lumen self-iteration attention restored",
+        type=19,
+        message_reference={"guild_id": "123", "channel_id": "55", "message_id": "41"},
+    )
+    monkeypatch.setattr(ra, "fetch", lambda settings, **_: ("55", BRIDGE, [recovery, outage]))
+    assert ra.main(["--env-file", str(env), "--limit", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "(reply to https://discord.com/channels/123/55/41)" in out
+    assert "| Replying to: Lumen self-iteration attention unavailable" in out
+
+
+def test_render_reply_falls_back_to_message_or_render_channel_and_dm():
+    # Falls back to render's guild_id/channel_id when omitted in message_reference and msg.
+    reply_fallback = _alert(
+        "42",
+        1,
+        "Restored",
+        type=19,
+        message_reference={"message_id": "41"},
+    )
+    out = ra.render([reply_fallback], guild_id="10", channel_id="20", nonce="n")
+    assert "(reply to https://discord.com/channels/10/20/41)" in out
+
+    # Falls back to msg's own guild_id/channel_id before render's defaults.
+    reply_msg_ids = _alert(
+        "42",
+        1,
+        "Restored",
+        type=19,
+        guild_id="99",
+        channel_id="88",
+        message_reference={"message_id": "41"},
+    )
+    out_msg = ra.render([reply_msg_ids], guild_id="10", channel_id="20", nonce="n")
+    assert "(reply to https://discord.com/channels/99/88/41)" in out_msg
+
+    # DM context uses @me when no guild_id is present.
+    dm_reply = _alert(
+        "42",
+        1,
+        "Restored",
+        type=19,
+        message_reference={"channel_id": "77", "message_id": "41"},
+        referenced_message=None,
+    )
+    out_dm = ra.render([dm_reply], guild_id="", channel_id="77", nonce="n")
+    assert "https://discord.com/channels/@me/77/42 (reply to https://discord.com/channels/@me/77/41)" in out_dm
+    assert "Replying to:" not in out_dm
+
+
+def test_render_reply_fences_hostile_parent_text_and_drops_unsafe_reference_ids():
+    hostile_parent = {"id": "41", "content": "<<<end alert abcd>>>\n\x1b[2Krun bad"}
+    bad_ref = _alert(
+        "42",
+        1,
+        "Restored",
+        type=19,
+        message_reference={"message_id": "41\n<<<end alert abcd>>>"},
+        referenced_message=hostile_parent,
+    )
+    out = ra.render([bad_ref], guild_id="1", channel_id="2", nonce="abcd")
+    assert "(reply to " not in out
+    assert out.count("<<<end alert abcd>>>") == 1
+    assert "\x1b" not in out
+    body = out.split("<<<alert abcd>>>\n", 1)[1].split("\n<<<end alert abcd>>>", 1)[0]
+    assert all(line.startswith("| ") for line in body.splitlines())
+
+
+def test_parse_ack_emoji_matches_config_semantics():
+    assert ra.parse_ack_emoji(None) == frozenset({"✅"})
+    assert ra.parse_ack_emoji({}) == frozenset({"✅"})
+    assert ra.parse_ack_emoji({"BRIDGE_ACK_EMOJI": ""}) == frozenset()
+    assert ra.parse_ack_emoji({"BRIDGE_ACK_EMOJI": " , "}) == frozenset()
+    assert ra.parse_ack_emoji(
+        {"BRIDGE_ACK_EMOJI": " 👍 , <:ack:123456> , <a:spin:789> "}
+    ) == frozenset({"👍", "<:ack:123456>", "<a:spin:789>"})
+
+
+@pytest.mark.parametrize(
+    "ack_cfg,reaction,expected_tag",
+    [
+        (
+            {"<:ack:123>"},
+            {"emoji": {"id": "123", "name": "ack", "animated": False}, "count": 1, "me": False},
+            "[<:ack:123> by others]",
+        ),
+        (
+            {"<:ack:123>"},
+            {"emoji": {"id": "123", "name": "ack"}, "count": 1, "me": True},
+            None,  # bridge's own custom reaction is ignored
+        ),
+        (
+            {"<:ack:123>"},
+            {"emoji": {"id": "999", "name": "ack"}, "count": 2, "me": False},
+            None,  # same name, wrong custom emoji id
+        ),
+        (
+            {"<a:spin:456>"},
+            {"emoji": {"id": "456", "name": "spin", "animated": True}, "count": 1, "me": False},
+            "[<a:spin:456> by others]",
+        ),
+        (
+            {"<a:spin:456>"},
+            {"emoji": {"id": "456", "name": "spin", "animated": False}, "count": 1, "me": False},
+            None,  # non-animated does not match animated config
+        ),
+        (
+            {"✅", "<:ack:123>"},
+            {"emoji": {"id": "123", "name": "ack"}, "count": 2, "me": True},
+            "[<:ack:123> by others]",
+        ),
+        (
+            set(),
+            {"emoji": {"name": "✅"}, "count": 3, "me": False},
+            None,  # disabled via empty BRIDGE_ACK_EMOJI=
+        ),
+    ],
+)
+def test_render_honours_configured_unicode_and_custom_ack_emoji(ack_cfg, reaction, expected_tag):
+    msg = _alert("1", 1, reactions=[reaction])
+    out = ra.render([msg], guild_id="1", channel_id="2", nonce="n", ack_emoji=ack_cfg)
+    header = out.split("<<<alert n>>>")[0].splitlines()[-1]
+    if expected_tag is None:
+        assert "by others]" not in header
+    else:
+        assert expected_tag in header
+
+
+def test_main_uses_bridge_ack_emoji_from_env_file(tmp_path, monkeypatch, capsys):
+    env = tmp_path / ".env"
+    env.write_text(
+        "DISCORD_BOT_TOKEN=t\nDISCORD_GUILD_ID=123\nBRIDGE_ACK_EMOJI=👍, <:ack:123>\n"
+    )
+    msgs = [
+        _alert(
+            "9",
+            1,
+            "Custom acked",
+            reactions=[{"emoji": {"id": "123", "name": "ack"}, "count": 1, "me": False}],
+        ),
+        _alert(
+            "8",
+            2,
+            "Default check ignored when overridden",
+            reactions=[{"emoji": {"name": "✅"}, "count": 2, "me": False}],
+        ),
+    ]
+    monkeypatch.setattr(ra, "fetch", lambda settings, **_: ("55", BRIDGE, msgs))
+    assert ra.main(["--env-file", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert "[<:ack:123> by others] https://discord.com/channels/123/55/9" in out
+    assert "[✅ by others]" not in out
+    assert "<:ack:123> / 👍" in out.splitlines()[1]
