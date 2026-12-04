@@ -36,6 +36,7 @@ import argparse
 import re
 import secrets
 import sys
+import time
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -45,6 +46,7 @@ API = "https://discord.com/api/v10"
 DISCORD_EPOCH_MS = 1420070400000
 FETCH_WINDOW = 100  # one page: the most Discord returns per request
 MAX_PAGES = 10  # bound GETs on a busy channel (at most 1,000 posts scanned)
+MAX_RETRY_AFTER = 5.0  # seconds we are willing to sleep once on HTTP 429
 MAX_LIMIT = 50
 # Discord caps an embed description at 4096 characters, so nothing the bridge
 # posts (self-iteration summaries run to 1,500) is cut; the cap only bounds output.
@@ -56,7 +58,15 @@ _ANNOUNCEMENT_CHANNEL = 5  # a text channel a Community guild converted; the bri
 _CATEGORY = 4
 _REPLY_TYPE = 19  # MessageType.REPLY (e.g. Lumen self-iteration recovery notices)
 _SEEN = "✅"
-_SAFE_ID = re.compile(r"[A-Za-z0-9_@-]+")
+_SNOWFLAKE = re.compile(r"[0-9]+")
+_sleep = time.sleep
+
+
+class FetchedMessages(list):
+    """Message list annotated with pagination termination metadata for ``coverage_notes``."""
+
+    capped: bool = False
+    stop_note: str | None = None
 
 
 class ReadAlertsError(Exception):
@@ -71,7 +81,9 @@ def load_settings(env_file: Path) -> dict[str, str]:
         raise ReadAlertsError(f"bridge env file not found: {env_file}")
     try:
         raw = dotenv_values(env_file, interpolate=False)
-        values = {k: (v or "").strip() for k, v in raw.items()}
+        # Skip bare keys (value is None), matching dotenv.load_dotenv() in config.py
+        # so a bare ``BRIDGE_ACK_EMOJI`` keeps the default rather than disabling acks.
+        values = {k: v.strip() for k, v in raw.items() if v is not None}
     except OSError as exc:
         raise ReadAlertsError(f"cannot read {env_file}: {type(exc).__name__}") from None
     if not values.get("DISCORD_BOT_TOKEN"):
@@ -187,6 +199,7 @@ def render(
     nonce: str | None = None,
     ack_emoji: Iterable[str] | None = None,
     known_messages: Mapping[str, dict] | None = None,
+    bridge_id: str | None = None,
 ) -> str:
     """Plain text for an agent: one fenced block of data per alert."""
     nonce = nonce or secrets.token_hex(4)
@@ -229,12 +242,17 @@ def render(
             f"{posted} {_event_time(msg, posted)}{_seen(msg, configured)}{link}{reply}",
             begin,
         ]
-        lines += [_fence(line) for line in _body(msg, known_messages=lookup)]
+        lines += [_fence(line) for line in _body(msg, known_messages=lookup, bridge_id=bridge_id)]
         lines.append(end)
     return "\n".join(lines)
 
 
-def _body(msg: dict, *, known_messages: Mapping[str, dict] | None = None) -> list[str]:
+def _body(
+    msg: dict,
+    *,
+    known_messages: Mapping[str, dict] | None = None,
+    bridge_id: str | None = None,
+) -> list[str]:
     parts: list[str] = []
     if msg.get("content"):
         parts.append(_clip(msg["content"]))
@@ -248,7 +266,7 @@ def _body(msg: dict, *, known_messages: Mapping[str, dict] | None = None) -> lis
         footer = (embed.get("footer") or {}).get("text")
         if footer:
             parts.append(_clip(footer, 300))
-    parent = _resolve_parent_message(msg, known_messages)
+    parent = _resolve_parent_message(msg, known_messages, bridge_id=bridge_id)
     if parent is not None:
         snippet = _parent_snippet(parent)
         if snippet:
@@ -258,21 +276,39 @@ def _body(msg: dict, *, known_messages: Mapping[str, dict] | None = None) -> lis
 
 
 def _resolve_parent_message(
-    msg: dict, known_messages: Mapping[str, dict] | None = None
+    msg: dict,
+    known_messages: Mapping[str, dict] | None = None,
+    *,
+    bridge_id: str | None = None,
 ) -> dict | None:
     if msg.get("type") != _REPLY_TYPE:
         return None
+    expected_author = (
+        bridge_id
+        if bridge_id is not None
+        else str((msg.get("author") or {}).get("id", ""))
+    )
+    candidate: dict | None = None
     if isinstance(msg.get("referenced_message"), dict):
-        return msg["referenced_message"]
-    # Explicit null means Discord confirmed the parent message was deleted.
-    if "referenced_message" in msg and msg["referenced_message"] is None:
+        candidate = msg["referenced_message"]
+    elif "referenced_message" in msg and msg["referenced_message"] is None:
+        # Explicit null means Discord confirmed the parent message was deleted.
         return None
-    if not known_messages:
+    elif known_messages:
+        ref = msg.get("message_reference")
+        ref_mid = str(ref.get("message_id") or "") if isinstance(ref, dict) else ""
+        found = known_messages.get(ref_mid) if ref_mid else None
+        if isinstance(found, dict):
+            candidate = found
+    if candidate is None:
         return None
-    ref = msg.get("message_reference")
-    ref_mid = str(ref.get("message_id") or "") if isinstance(ref, dict) else ""
-    found = known_messages.get(ref_mid) if ref_mid else None
-    return found if isinstance(found, dict) else None
+    # Keep the fenced body's "posted by the bridge bot" guarantee: an inline
+    # parent not authored as a bridge alert keeps only the header jump link.
+    if expected_author and not bridge_alerts([candidate], expected_author):
+        return None
+    if not expected_author and _is_command_reply(candidate):
+        return None
+    return candidate
 
 
 def _reply_link(msg: dict, *, guild_id: str, channel_id: str) -> str:
@@ -283,20 +319,19 @@ def _reply_link(msg: dict, *, guild_id: str, channel_id: str) -> str:
     ref = ref if isinstance(ref, dict) else {}
     if ref.get("type") not in (None, 0):
         return ""
-    referenced = msg.get("referenced_message")
-    referenced = referenced if isinstance(referenced, dict) else None
+    raw_referenced = msg.get("referenced_message")
+    deleted = "referenced_message" in msg and raw_referenced is None
+    referenced = raw_referenced if isinstance(raw_referenced, dict) else None
     ref_mid = str(ref.get("message_id") or (referenced.get("id") if referenced else "") or "")
     if not ref_mid:
         return ""
     ref_cid = str(ref.get("channel_id") or msg.get("channel_id") or channel_id or "")
     ref_gid = str(ref.get("guild_id") or msg.get("guild_id") or guild_id or "@me")
-    if not (
-        _SAFE_ID.fullmatch(ref_gid)
-        and _SAFE_ID.fullmatch(ref_cid)
-        and _SAFE_ID.fullmatch(ref_mid)
-    ):
+    valid_gid = ref_gid == "@me" or bool(_SNOWFLAKE.fullmatch(ref_gid))
+    if not (valid_gid and _SNOWFLAKE.fullmatch(ref_cid) and _SNOWFLAKE.fullmatch(ref_mid)):
         return ""
-    return f" (reply to https://discord.com/channels/{ref_gid}/{ref_cid}/{ref_mid})"
+    suffix = ", deleted" if deleted else ""
+    return f" (reply to https://discord.com/channels/{ref_gid}/{ref_cid}/{ref_mid}{suffix})"
 
 
 def _parent_snippet(ref_msg: dict) -> str:
@@ -420,13 +455,41 @@ def _timestamp(msg: dict) -> datetime:
         raise ReadAlertsError("Discord returned a message without a readable timestamp") from None
 
 
+def _retry_after_seconds(resp) -> float | None:
+    headers = getattr(resp, "headers", None) or {}
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is None:
+        try:
+            body = resp.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if isinstance(body, dict):
+            raw = body.get("retry_after")
+    if raw is None:
+        return None
+    try:
+        delay = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if delay < 0 or delay != delay:  # reject negative and NaN
+        return None
+    return delay
+
+
 def _get(client, path: str, **params) -> Any:
     import httpx
 
-    try:
-        resp = client.get(path, params=params or None)
-    except httpx.HTTPError as exc:
-        raise ReadAlertsError(f"Discord unreachable: {type(exc).__name__}") from None
+    for attempt in range(2):
+        try:
+            resp = client.get(path, params=params or None)
+        except httpx.HTTPError as exc:
+            raise ReadAlertsError(f"Discord unreachable: {type(exc).__name__}") from None
+        if resp.status_code == 429 and attempt == 0:
+            delay = _retry_after_seconds(resp)
+            if delay is not None and delay <= MAX_RETRY_AFTER:
+                _sleep(delay)
+                continue
+        break
     if resp.status_code in (401, 403):
         raise ReadAlertsError(f"Discord refused the bridge token ({resp.status_code}) for {path}")
     if resp.status_code != 200:
@@ -435,6 +498,15 @@ def _get(client, path: str, **params) -> Any:
         return resp.json()
     except ValueError:
         raise ReadAlertsError(f"Discord returned a non-JSON body for {path}") from None
+
+
+def _partial_stop_note(messages: list[dict], pages_read: int, reason: str) -> str:
+    page_label = "1 page" if pages_read == 1 else f"{pages_read} pages"
+    oldest = _timestamp(messages[-1]).isoformat(timespec="seconds")
+    return (
+        f"stopped after {len(messages)} posts ({page_label}) because {reason};"
+        f" older alerts may exist (oldest searched is {oldest})"
+    )
 
 
 def fetch(
@@ -449,7 +521,7 @@ def fetch(
     *max_pages* pages when needed."""
     import httpx
 
-    page_cap = MAX_PAGES if max_pages is None else max_pages
+    page_cap = max(1, MAX_PAGES if max_pages is None else max_pages)
     headers = {
         "Authorization": f"Bot {settings['DISCORD_BOT_TOKEN']}",
         "User-Agent": "DiscordBot (https://github.com/cirwel/unitares-discord-bridge, read-alerts)",
@@ -467,26 +539,50 @@ def fetch(
             settings.get("BRIDGE_ALERTS_CHANNEL_ID", ""),
         )
         cid = str(channel["id"])
-        messages: list[dict] = []
+        messages = FetchedMessages()
+        seen_ids: set[str] = set()
+        pages_read = 0
         before: str | None = None
-        for _ in range(max(1, page_cap)):
+        for page_idx in range(page_cap):
             params: dict[str, Any] = {"limit": FETCH_WINDOW}
             if before is not None:
                 params["before"] = before
-            batch = _get(client, f"/channels/{cid}/messages", **params)
-            if not isinstance(batch, list) or not all(isinstance(m, dict) for m in batch):
-                raise ReadAlertsError(
-                    f"Discord returned an unexpected body for /channels/{cid}/messages"
+            try:
+                batch = _get(client, f"/channels/{cid}/messages", **params)
+                if not isinstance(batch, list) or not all(isinstance(m, dict) for m in batch):
+                    raise ReadAlertsError(
+                        f"Discord returned an unexpected body for /channels/{cid}/messages"
+                    )
+                for m in batch:
+                    _timestamp(m)
+            except ReadAlertsError as exc:
+                if pages_read == 0:
+                    raise
+                messages.stop_note = _partial_stop_note(messages, pages_read, str(exc))
+                break
+            batch_ids = [str(m["id"]) for m in batch if m.get("id") is not None]
+            if pages_read > 0 and any(mid in seen_ids for mid in batch_ids):
+                messages.stop_note = _partial_stop_note(
+                    messages, pages_read, "Discord repeated an earlier message id"
                 )
+                break
             messages.extend(batch)
+            seen_ids.update(batch_ids)
+            pages_read += 1
             if len(batch) < FETCH_WINDOW:
                 break
             if since is not None and _timestamp(batch[-1]) < since:
                 break
             if since is None and len(bridge_alerts(messages, bridge_id)) >= limit:
                 break
+            if page_idx + 1 >= page_cap:
+                messages.capped = True
+                break
             oldest_id = str(batch[-1].get("id") or "")
             if not oldest_id or oldest_id == before:
+                messages.stop_note = _partial_stop_note(
+                    messages, pages_read, "the oldest post had no usable cursor id"
+                )
                 break
             before = oldest_id
         return cid, bridge_id, messages
@@ -518,6 +614,7 @@ def main(argv: list[str] | None = None) -> int:
             channel_id=cid,
             ack_emoji=ack_emoji,
             known_messages=by_id,
+            bridge_id=bridge_id,
         )
         notes = coverage_notes(messages, alerts, chosen, limit=limit, since=since)
     except ReadAlertsError as exc:
@@ -557,8 +654,31 @@ def coverage_notes(
     matching = len(alerts) if since is None else sum(_timestamp(m) >= since for m in alerts)
     if matching > len(chosen):
         notes.append(f"{matching - len(chosen)} more matching alert(s) not shown; raise --limit")
+    stop_note = getattr(page, "stop_note", None)
+    if stop_note:
+        notes.append(stop_note)
+        return notes
     page_cap = MAX_PAGES if max_pages is None else max_pages
     window_cap = max(1, page_cap) * FETCH_WINDOW
+    capped = getattr(page, "capped", None)
+    if capped is None:
+        capped = len(page) >= window_cap
+    if capped:
+        pages = (len(page) + FETCH_WINDOW - 1) // FETCH_WINDOW
+        page_label = "1 page" if pages == 1 else f"{pages} pages"
+        oldest = _timestamp(page[-1]).isoformat(timespec="seconds")
+        if since is None and len(chosen) < limit:
+            notes.append(
+                f"only the newest {len(page)} posts ({page_label}) were searched and they"
+                f" held fewer than --limit alerts; older alerts may exist (oldest searched"
+                f" is {oldest})"
+            )
+        if since is not None and _timestamp(page[-1]) >= since:
+            notes.append(
+                f"only the newest {len(page)} posts ({page_label}) were searched and all"
+                f" are inside --since; older matches may exist (oldest searched is {oldest})"
+            )
+    return notes
     if len(page) >= window_cap:
         pages = (len(page) + FETCH_WINDOW - 1) // FETCH_WINDOW
         page_label = "1 page" if pages == 1 else f"{pages} pages"
