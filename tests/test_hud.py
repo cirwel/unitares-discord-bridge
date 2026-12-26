@@ -90,3 +90,28 @@ def test_hud_carries_a_real_dated_timestamp():
         assert re.search(
             r"Updated \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC$", embed.footer.text
         )
+
+
+def test_hud_description_fits_discord_and_keeps_paused_agents():
+    agents = [{"id": f"a{n}", "label": f"claude_session_{n:03d}"} for n in range(200)]
+    calm = {"E": 0.7, "I": 0.7, "S": 0.2, "V": 0.0, "verdict": "proceed"}
+    metrics = {a["id"]: calm for a in agents}
+    metrics["a199"] = {**calm, "verdict": "pause"}
+    embed = build_hud_embed(agents, metrics)
+    text = embed.description
+    assert len(text.encode("utf-16-le")) // 2 <= 4096
+    lines = text.split("\n")
+    assert "claude_session_199" in lines[0]
+    assert lines[-1] == f"… and {200 - (len(lines) - 1)} more not shown"
+    assert "200 agents | 1 paused" in embed.footer.text
+
+
+def test_hud_short_list_is_not_cut():
+    agents = [{"id": "a1", "label": "one"}, {"id": "a2", "label": "two"}]
+    embed = build_hud_embed(agents, {})
+    assert embed.description.split("\n") == ["⚪ **one**  no state", "⚪ **two**  no state"]
+
+
+def test_hud_survives_one_oversized_label():
+    embed = build_hud_embed([{"id": "a1", "label": "x" * 5000}], {})
+    assert 0 < len(embed.description) <= 4096
