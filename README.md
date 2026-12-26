@@ -179,8 +179,21 @@ started to look at the PR:
 | `BRIDGE_DISPATCH_HANDOFF_MENTION` | The dispatch bot as one user mention, `<@123456789>`. Not a role. |
 | `BRIDGE_DISPATCH_HANDOFF_REPO_OWNERS` | GitHub owners whose PRs may be handed off, comma-separated. No wildcard. |
 | `BRIDGE_DISPATCH_HANDOFF_VIGIL_AGENT_UUID` | *(Optional)* Canonical UUID of Vigil's governance agent. When set, only findings with server-verified provenance matching this UUID trigger a handoff; a malformed non-empty value disables handoff fail-closed. |
+| `BRIDGE_DISPATCH_HANDOFF_FAMILY_ROUTES` | *(Optional)* `family=channel_id:bot_user_id`, comma-separated, for `anthropic`, `openai` and `google`. Sends a PR to the dispatch bot of the family that wrote it. A malformed value disables handoff. |
 
-The dispatch bot must also list this bridge's bot id in its own
+**Which bot is asked:** with family routes set, the PR body's signed model picks
+the bot, because a fix from the author's own family keeps the other families
+free to review. That bot may fix the PR, but only when the Vigil UUID is also
+pinned. An unsigned PR, an unknown model, a family with no route, or a family
+whose bot was not found in its channel at startup goes to the default bot, for a
+diagnosis only. So the default bot's own family needs a route too. A bot that is
+found but offline or out of quota is not detected.
+
+Each bot, the default one included, must be a server member that can read its
+channel when the bridge starts; if that lookup fails, its route is off until
+the next restart.
+
+Each dispatch bot must also list this bridge's bot id in its own
 `DISPATCH_TRIGGER_BOT_IDS`; otherwise the message starts nothing. Each handoff
 starts an agent run, so turning this on is a spending decision.
 
@@ -196,9 +209,8 @@ matching finding and trigger the diagnose-only handoff.
 
 The message is fixed text plus the repository, the PR number and the PR's
 agent signature, each validated. The finding's own message and link are never
-copied in, because the text becomes an agent's prompt. It asks for a diagnosis
-and tells the agent not to push to a PR it does not own, merge it, or mark it
-ready. No other finding class is handed off, and which class is not
+copied in, because the text becomes an agent's prompt. It always tells the agent
+not to merge the PR or mark it ready. No other finding class is handed off, and which class is not
 configurable. The finding's ordinary embed still posts to its usual channel.
 See `src/bridge/dispatch_handoff.py`.
 

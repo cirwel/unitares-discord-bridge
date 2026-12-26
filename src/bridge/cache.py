@@ -74,8 +74,11 @@ class FindingDeliveryCache:
         )]
         if send_kwargs.get("content") is not None:
             # A text post about a finding (the dispatch handoff) is a different
-            # message from that finding's embed, even in the same channel.
-            identity.append("text")
+            # message from that finding's embed, even in the same channel. It
+            # is one per finding whatever its channel: the family route can
+            # resolve differently after a restart, and a second post would
+            # start a second agent run.
+            identity[0] = "text"
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         # Only identical sends wait on each other; an unrelated critical alert
         # must not wait behind another channel's network operation.

@@ -11,7 +11,8 @@ from bridge import bot as bot_module
 from bridge.cache import FindingDeliveryCache
 from bridge.delivery import Outgoing, message_nonce
 from bridge.dispatch_handoff import (
-    HandoffConfig, handoff_outgoing, handoff_text, parse_config,
+    HandoffConfig, HandoffRoute, handoff_outgoing, handoff_text, model_family, parse_config,
+    parse_family_routes,
 )
 from bridge.event_poller import EventPoller
 from bridge.ws_events import WSEventSubscriber
@@ -280,7 +281,7 @@ async def test_handoff_and_embed_in_the_same_channel_are_both_sent():
 # --- the poller queues it beside the finding's own post -----------------------
 
 
-def _poller(events, *, handoff: bool):
+def _poller(events, *, handoff: bool, config=CFG, family_channels=None):
     gov = MagicMock()
     gov.fetch_events = AsyncMock(return_value=events)
     gov.record_bridge_event = AsyncMock(return_value=True)
@@ -292,7 +293,8 @@ def _poller(events, *, handoff: bool):
         gov, cache, _channel("activity", 1), _channel("signals", 2), _channel("alerts", 3),
         residents_channel=_channel("residents", 4),
         handoff_channel=_channel("beam-claude", 42) if handoff else None,
-        handoff_config=CFG if handoff else None,
+        handoff_config=config if handoff else None,
+        handoff_family_channels=family_channels,
     )
     queued: list = []
     poller._message_queue.put_nowait = queued.append
@@ -440,11 +442,13 @@ def _patch_bot_handoff_env(
     mention: str = "",
     owners: str = "",
     vigil_uuid: str = "",
+    routes: str = "",
 ) -> None:
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_CHANNEL_ID", channel)
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_MENTION", mention)
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_REPO_OWNERS", owners)
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_VIGIL_AGENT_UUID", vigil_uuid)
+    monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_FAMILY_ROUTES", routes)
 
 
 def test_bot_load_handoff_config_passes_vigil_uuid(monkeypatch, caplog):
@@ -459,6 +463,17 @@ def test_bot_load_handoff_config_passes_vigil_uuid(monkeypatch, caplog):
         cfg = bot_module._load_handoff_config()
     assert cfg == HandoffConfig(424242, f"<@{BOT}>", BOT, frozenset({"acmeco"}), VIGIL_UUID)
     assert caplog.records == []
+
+
+def test_bot_load_handoff_config_passes_family_routes(monkeypatch, caplog):
+    env = {"channel": "424242", "mention": f"<@{BOT}>", "owners": "acmeco"}
+    _patch_bot_handoff_env(monkeypatch, **env, routes=f"openai=12345:{CODEX_BOT}")
+    cfg = bot_module._load_handoff_config()
+    assert cfg.family_routes == {"openai": HandoffRoute(12345, CODEX_BOT)}
+    _patch_bot_handoff_env(monkeypatch, **env, routes="   ")
+    with caplog.at_level("WARNING", logger="bridge"):
+        assert bot_module._load_handoff_config() is None
+    assert "family routes" in caplog.text
 
 
 @pytest.mark.parametrize("bad_uuid", ["not-a-uuid", "   "])
@@ -501,3 +516,182 @@ def test_bot_load_handoff_config_silent_when_all_unset(monkeypatch, caplog):
     with caplog.at_level("WARNING", logger="bridge"):
         assert bot_module._load_handoff_config() is None
     assert caplog.records == []
+
+
+# --- routing to the author's family -------------------------------------------
+
+CODEX_BOT = 222333444555666777
+ROUTES = {"openai": HandoffRoute(43, CODEX_BOT)}
+CFG_ROUTED = HandoffConfig(
+    channel_id=42, mention=f"<@{BOT}>", user_id=BOT, owners=frozenset({"acmeco"}),
+    vigil_agent_uuid=VIGIL_UUID, family_routes=ROUTES,
+)
+VERIFIED = {"provenance_verified": True, "verified_actor_agent_uuid": VIGIL_UUID}
+
+
+@pytest.mark.parametrize("model, family", [
+    ("claude-opus-5-5", "anthropic"),
+    ("gpt-6.3-astra", "openai"),
+    ("GPT-6.2-sol", "openai"),
+    ("gemini-4-neon-high", "google"),
+    ("glm-5.3", None),
+    ("not-claude-1", None),
+    ("gpt-", None),
+    ("claude-x <@1>", None),
+    ("", None),
+    (None, None),
+    (7, None),
+])
+def test_model_family(model, family):
+    assert model_family(model) == family
+
+
+def test_parse_family_routes():
+    assert parse_family_routes("") == parse_family_routes(None) == {}
+    assert parse_family_routes("openai=12345:67890, google=22345:77890") == {
+        "openai": HandoffRoute(12345, 67890), "google": HandoffRoute(22345, 77890),
+    }
+
+
+@pytest.mark.parametrize("raw", [
+    "openai", "openai=12345", "openai=12345:67890,", "nous=12345:67890",
+    "openai=12345:67890,openai=22345:77890", "openai=12345:<@67890>",
+    "openai=12345:67890\nx", "openai=١٢٣٤٥:67890", "   ", "\t\n",
+])
+def test_malformed_routes_disable_the_handoff(raw):
+    assert parse_family_routes(raw) is None
+    assert parse_config("424242", f"<@{BOT}>", "acmeco", None, raw) is None
+
+
+def test_author_family_bot_is_asked_and_may_fix():
+    codex = _channel("dispatch-codex", 43)
+    item = handoff_outgoing(
+        _finding(author_model="gpt-6.3-astra", **VERIFIED),
+        _channel("beam-claude", 42), CFG_ROUTED, {"openai": codex},
+    )
+    assert item.channel is codex
+    assert item.content.startswith(f"<@{CODEX_BOT}> ")
+    assert str(BOT) not in item.content
+    assert [u.id for u in item.allowed_mentions.users] == [CODEX_BOT]
+    assert "fix it on its branch" in item.content
+    assert "Do not merge it or mark it ready." in item.content
+
+
+DIAGNOSE_ONLY = "Diagnose only: do not push to its branch."
+
+
+@pytest.mark.parametrize("model, author, channels", [
+    ("gpt-6.3-astra", UUID, {}),                 # route's bot not usable at startup
+    ("gemini-4-neon-high", UUID, {"openai": 1}),  # known family, no route
+    ("glm-5.3", UUID, {"openai": 1}),             # unclassified
+    (None, UUID, {"openai": 1}),                 # no model
+    ("gpt-6.3-astra", None, {"openai": 1}),       # a model but no signature
+    ("gpt-6.3-astra", "", {"openai": 1}),
+    ("gpt-6.3-astra", "not-a-uuid", {"openai": 1}),
+])
+def test_no_usable_route_means_default_bot_and_diagnosis_only(model, author, channels):
+    default = _channel("beam-claude", 42)
+    item = handoff_outgoing(
+        _finding(author_model=model, author_agent_uuid=author, **VERIFIED),
+        default, CFG_ROUTED, channels,
+    )
+    assert item.channel is default
+    assert [u.id for u in item.allowed_mentions.users] == [BOT]
+    assert DIAGNOSE_ONLY in item.content
+    assert "fix it on its branch" not in item.content
+
+
+@pytest.mark.parametrize("stamped", [{}, VERIFIED])
+def test_unpinned_provenance_never_invites_a_fix(stamped):
+    cfg = HandoffConfig(42, f"<@{BOT}>", BOT, frozenset({"acmeco"}), None, ROUTES)
+    item = handoff_outgoing(
+        _finding(author_model="gpt-6.3-astra", **stamped), _channel("beam-claude", 42), cfg,
+        {"openai": _channel("dispatch-codex", 43)},
+    )
+    assert item.channel.id == 43
+    assert DIAGNOSE_ONLY in item.content
+
+
+@pytest.mark.asyncio
+async def test_rerouted_replay_of_a_finding_starts_no_second_run():
+    """WS posts to the family channel; after a restart REST resolves the default."""
+    rows: dict = {}
+    store = MagicMock()
+    store.get_finding_delivery = AsyncMock(side_effect=rows.get)
+    store.put_finding_delivery = AsyncMock(side_effect=rows.__setitem__)
+    default, codex = _channel("beam-claude", 42), _channel("dispatch-codex", 43)
+    event = _finding(author_model="gpt-6.3-astra", **VERIFIED)
+    for channels in ({"openai": codex}, {}):
+        item = handoff_outgoing(event, default, CFG_ROUTED, channels)
+        await FindingDeliveryCache(store=store).send(
+            item.channel, item.embed, item.source_event, **item.send_kwargs()
+        )
+    assert codex.send.await_count == 1
+    assert default.send.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_only_a_channel_the_other_bot_can_read_becomes_a_route(monkeypatch):
+    members = {CODEX_BOT: MagicMock(id=CODEX_BOT, bot=True), 999: MagicMock(id=999, bot=False)}
+
+    def channel(name, cid, *, readable=True, writable=True):
+        ch = _channel(name, cid)
+        ch.guild.fetch_member = AsyncMock(side_effect=lambda uid: members[uid])
+        ch.permissions_for.side_effect = lambda who: (
+            MagicMock(send_messages=writable) if who is ch.guild.me
+            else MagicMock(view_channel=readable)
+        )
+        return ch
+
+    chans = {
+        43: channel("dispatch-codex", 43), 3: channel("alerts", 3),
+        45: channel("private", 45, readable=False),
+        46: channel("read-only", 46, writable=False),
+    }
+    fake = MagicMock()
+    fake.user = MagicMock(id=1)
+    fake.get_channel = chans.get
+    monkeypatch.setattr(bot_module, "bot", fake)
+
+    async def resolve(channel_id, user_id):
+        cfg = HandoffConfig(
+            42, f"<@{BOT}>", BOT, frozenset({"acmeco"}), VIGIL_UUID,
+            {"openai": HandoffRoute(channel_id, user_id)},
+        )
+        return await bot_module._resolve_family_channels(cfg, chans[3])
+
+    assert await resolve(43, CODEX_BOT) == {"openai": chans[43]}
+    assert await resolve(44, CODEX_BOT) == {}   # no such channel
+    assert await resolve(3, CODEX_BOT) == {}    # #alerts
+    assert await resolve(45, CODEX_BOT) == {}   # the bot cannot read it
+    assert await resolve(46, CODEX_BOT) == {}   # this bridge cannot post there
+    assert await resolve(43, 999) == {}         # a person
+    assert await resolve(43, 12345) == {}       # not in the server
+    fake.user = MagicMock(id=CODEX_BOT)
+    assert await resolve(43, CODEX_BOT) == {}   # this bot itself
+
+
+@pytest.mark.asyncio
+async def test_poller_and_ws_send_to_the_family_channel():
+    event = _finding(author_model="gpt-6.3-astra", **VERIFIED)
+    codex = _channel("dispatch-codex", 43)
+    poller, queued = _poller(
+        [event], handoff=True, config=CFG_ROUTED, family_channels={"openai": codex},
+    )
+    await poller._enqueue_handoff(event)
+    assert [item.channel for item in queued] == [codex]
+
+    sub = WSEventSubscriber(
+        "http://localhost:8767",
+        _channel("activity", 1),
+        _channel("signals", 2),
+        _channel("alerts", 3),
+        residents_channel=_channel("residents", 4),
+        handoff_channel=_channel("beam-claude", 42),
+        handoff_config=CFG_ROUTED,
+        handoff_family_channels={"openai": codex},
+    )
+    ws_queued: list = []
+    sub._send_queue.put_nowait = ws_queued.append
+    await sub._dispatch(event)
+    assert _names(ws_queued) == ["residents", "dispatch-codex"]

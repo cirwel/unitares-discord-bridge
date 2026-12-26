@@ -20,10 +20,12 @@ from bridge.config import (
     AGENT_TAGS_FAILURE_TTL_SECONDS, RESIDENT_AGENT_TAGS, EMBODIED_STATE_CHANNEL,
     BRIDGE_LOG_PATH,
     DISPATCH_HANDOFF_CHANNEL_ID, DISPATCH_HANDOFF_MENTION, DISPATCH_HANDOFF_REPO_OWNERS,
+    DISPATCH_HANDOFF_FAMILY_ROUTES,
     DISPATCH_HANDOFF_VIGIL_AGENT_UUID,
 )
 from bridge.dispatch_handoff import (
     HandoffConfig,
+    HandoffRoute,
     parse_config as parse_handoff_config,
     parse_vigil_agent_uuid,
 )
@@ -135,6 +137,7 @@ def _load_handoff_config() -> HandoffConfig | None:
         DISPATCH_HANDOFF_MENTION,
         DISPATCH_HANDOFF_REPO_OWNERS,
         DISPATCH_HANDOFF_VIGIL_AGENT_UUID,
+        DISPATCH_HANDOFF_FAMILY_ROUTES,
     )
     if cfg is not None:
         return cfg
@@ -149,12 +152,59 @@ def _load_handoff_config() -> HandoffConfig | None:
         or DISPATCH_HANDOFF_MENTION
         or DISPATCH_HANDOFF_REPO_OWNERS
         or DISPATCH_HANDOFF_VIGIL_AGENT_UUID
+        or DISPATCH_HANDOFF_FAMILY_ROUTES
     ):
         log.warning(
             "Dispatch handoff settings are incomplete or malformed — handoff "
-            "disabled (need a channel id, one <@user> mention and repo owners)"
+            "disabled (need a channel id, one <@user> mention and repo owners; "
+            "family routes, if set, as family=channel_id:user_id)"
         )
     return None
+
+
+async def _is_other_bot(ch: discord.TextChannel, user_id: int) -> bool:
+    """True when ``user_id`` is another bot that can read ``ch``; False if unknown.
+
+    Looked up as a server member, not a Discord user: an account that has left
+    the server still exists, but a mention of it starts nothing.
+    """
+    try:
+        target = await asyncio.wait_for(ch.guild.fetch_member(user_id), timeout=5.0)
+        return (
+            bool(target.bot)
+            and (bot.user is None or target.id != bot.user.id)
+            and bool(ch.permissions_for(target).view_channel)
+        )
+    except Exception as exc:  # noqa: BLE001 - unverifiable target disables it
+        log.warning("Dispatch handoff: could not look up the mentioned bot: %r", exc)
+        return False
+
+
+async def _resolve_family_channels(
+    cfg: HandoffConfig, alerts_ch: discord.TextChannel | None
+) -> dict[str, discord.TextChannel]:
+    """Channels of the family routes that are usable now.
+
+    Same checks as the default route. A route that fails one is left out, so
+    its PRs go to the default bot.
+    """
+    async def check(family: str, route: HandoffRoute):
+        ch = bot.get_channel(route.channel_id)
+        if (
+            not isinstance(ch, discord.TextChannel)
+            or (alerts_ch is not None and ch.id == alerts_ch.id)
+            # A post refused for permissions is dropped, not rerouted.
+            or not ch.permissions_for(ch.guild.me).send_messages
+            or not await _is_other_bot(ch, route.user_id)
+        ):
+            log.warning("Dispatch handoff: %s route unusable — using the default bot", family)
+            return None
+        log.info("Dispatch handoff: %s PRs go to #%s (%d)", family, ch.name, ch.id)
+        return family, ch
+
+    # Together, so three slow lookups cost the startup one timeout, not three.
+    found = await asyncio.gather(*(check(f, r) for f, r in cfg.family_routes.items()))
+    return dict(item for item in found if item is not None)
 
 
 @bot.event
@@ -233,6 +283,7 @@ async def on_ready():
     # Looked up by id; the operator names it.
     handoff_config = _load_handoff_config()
     handoff_ch: discord.TextChannel | None = None
+    handoff_family_chs: dict[str, discord.TextChannel] = {}
     if handoff_config is not None:
         ch = bot.get_channel(handoff_config.channel_id)
         if not isinstance(ch, discord.TextChannel):
@@ -252,20 +303,9 @@ async def on_ready():
             # would ping them on every stalled PR, and our own would address
             # ourselves. Checked last and bounded, so a slow lookup for an
             # optional feature cannot hold up the event feeds for long.
-            target_is_bot = False
-            try:
-                target = await asyncio.wait_for(
-                    bot.fetch_user(handoff_config.user_id), timeout=5.0,
-                )
-                target_is_bot = bool(getattr(target, "bot", False)) and (
-                    bot.user is None or target.id != bot.user.id
-                )
-            except Exception as exc:  # noqa: BLE001 - unverifiable target disables it
-                log.warning(
-                    "Dispatch handoff: could not look up the mentioned user: %r", exc,
-                )
-            if target_is_bot:
+            if await _is_other_bot(ch, handoff_config.user_id):
                 handoff_ch = ch
+                handoff_family_chs = await _resolve_family_channels(handoff_config, alerts_ch)
                 log.info(
                     "Dispatch handoff enabled: stalled draft PRs under %s go to #%s (%d) "
                     "(provenance gate: %s)",
@@ -274,7 +314,7 @@ async def on_ready():
                 )
             else:
                 log.warning(
-                    "BRIDGE_DISPATCH_HANDOFF_MENTION does not name another bot — "
+                    "BRIDGE_DISPATCH_HANDOFF_MENTION does not name another bot in that channel — "
                     "dispatch handoff disabled"
                 )
                 handoff_config = None
@@ -296,6 +336,7 @@ async def on_ready():
             delivery_cache=delivery_cache,
             handoff_channel=handoff_ch,
             handoff_config=handoff_config,
+            handoff_family_channels=handoff_family_chs,
             tag_resolver=AgentTagResolver(
                 gov_client,
                 ttl=AGENT_TAGS_TTL_SECONDS,
@@ -362,6 +403,7 @@ async def on_ready():
             label_cache=AgentLabelCache(gov_client),
             handoff_channel=handoff_ch,
             handoff_config=handoff_config,
+            handoff_family_channels=handoff_family_chs,
         )
         await ws_subscriber.start()
         log.info(
