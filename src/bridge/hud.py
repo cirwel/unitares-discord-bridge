@@ -33,6 +33,33 @@ NO_STATE_EMOJI = "⚪"  # white circle
 DEFAULT_METRICS = {"E": 0.0, "I": 0.0, "S": 0.0, "V": 0.0, "verdict": "guide"}
 
 
+# Discord rejects the whole edit when a description passes this, so one busy
+# day froze the HUD on its last short version. Counted in UTF-16 units, the
+# stricter reading, because every line starts with an emoji.
+MAX_DESCRIPTION = 4096
+
+# Lines that need attention come first, so the cut only ever drops calm ones
+# until those run out.
+_VERDICT_ORDER = {"reject": 0, "pause": 0, "guide": 1}
+
+
+def _fit_lines(lines: list[str]) -> str:
+    """Join ``lines``, replacing whatever will not fit with a count."""
+    def units(text: str) -> int:
+        return len(text.encode("utf-16-le")) // 2
+
+    full = "\n".join(lines)
+    if units(full) <= MAX_DESCRIPTION:
+        return full
+    kept = list(lines)
+    while kept:
+        kept.pop()
+        text = "\n".join([*kept, f"… and {len(lines) - len(kept)} more not shown"])
+        if units(text) <= MAX_DESCRIPTION:
+            return text
+    return f"{len(lines)} agents, none short enough to show"
+
+
 def build_hud_embed(
     agents: list[dict],
     metrics: dict[str, dict],
@@ -74,7 +101,7 @@ def build_hud_embed(
         embed.set_footer(text=f"{conn_line}0 agents | 0 paused | 0 boundary | Updated {updated}")
         return embed
 
-    lines: list[str] = []
+    lines: list[tuple[int, str]] = []
     paused = 0
     boundary = 0
     no_state = 0
@@ -88,7 +115,7 @@ def build_hud_embed(
             # No reading. Say so. Printing zeros here would put a fabricated
             # vector in the same columns as a measured one.
             no_state += 1
-            lines.append(f"{NO_STATE_EMOJI} **{label}**  no state")
+            lines.append((3, f"{NO_STATE_EMOJI} **{label}**  no state"))
             continue
 
         verdict = m.get("verdict", "guide")
@@ -104,12 +131,14 @@ def build_hud_embed(
         s_val = m.get("S", 0.0)
         v_val = m.get("V", 0.0)
 
-        lines.append(
+        lines.append((
+            _VERDICT_ORDER.get(verdict, 2),
             f"{emoji} **{label}**  "
-            f"E={e_val:.2f}  I={i_val:.2f}  S={s_val:.2f}  V={v_val:.2f}"
-        )
+            f"E={e_val:.2f}  I={i_val:.2f}  S={s_val:.2f}  V={v_val:.2f}",
+        ))
 
-    embed.description = "\n".join(lines)
+    lines.sort(key=lambda item: item[0])  # stable: listing order within a group
+    embed.description = _fit_lines([line for _, line in lines])
     footer = f"{conn_line}{len(agents)} agents | {paused} paused | {boundary} boundary"
     if no_state:
         footer += f" | {no_state} no state"
