@@ -23,6 +23,7 @@ from bridge.config import (
     DISPATCH_HANDOFF_FAMILY_ROUTES,
     DISPATCH_HANDOFF_VIGIL_AGENT_UUID,
 )
+from bridge.dispatch_fallback import FailedRunWatcher
 from bridge.dispatch_handoff import (
     HandoffConfig,
     HandoffRoute,
@@ -126,6 +127,7 @@ hud_updater: HUDUpdater | None = None
 lumen_poller: LumenPoller | None = None
 iteration_poller: LumenIterationPoller | None = None
 digest_poller: LumenDigestPoller | None = None
+failed_run_watcher: FailedRunWatcher | None = None
 audit_channel: discord.TextChannel | None = None
 _initialized: bool = False
 
@@ -209,7 +211,7 @@ async def _resolve_family_channels(
 
 @bot.event
 async def on_ready():
-    global cache, event_poller, ws_subscriber, hud_updater, lumen_poller, iteration_poller, digest_poller, audit_channel, _initialized
+    global cache, event_poller, ws_subscriber, hud_updater, lumen_poller, iteration_poller, digest_poller, failed_run_watcher, audit_channel, _initialized
 
     if _initialized:
         log.info("Reconnected as %s (skipping re-init)", bot.user)
@@ -412,6 +414,19 @@ async def on_ready():
             f"#{phase_b_ch.name} ({phase_b_ch.id})" if phase_b_ch else "disabled",
         )
 
+    # When a family bot's run on a handoff fails, the default bot is asked for
+    # a diagnosis (bridge/dispatch_fallback.py).
+    if event_poller and handoff_config and handoff_ch and handoff_family_chs and bot.user:
+        failed_run_watcher = FailedRunWatcher(
+            cache, handoff_config, handoff_ch, handoff_family_chs,
+            self_id=bot.user.id, fetch_thread=bot.fetch_channel,
+        )
+        await failed_run_watcher.start()
+        log.info(
+            "Failed-run watcher started for: %s",
+            ", ".join(sorted(failed_run_watcher.watched)) or "no route",
+        )
+
     # Start the HUD updater if the channel exists
     hud_ch = channels.get("governance-hud")
     if hud_ch:
@@ -491,7 +506,7 @@ async def on_ready():
 
 async def shutdown_bridge() -> None:
     """Graceful shutdown: stop all background tasks and close the cache."""
-    global cache, event_poller, ws_subscriber, hud_updater, lumen_poller, iteration_poller, digest_poller, audit_channel, _initialized
+    global cache, event_poller, ws_subscriber, hud_updater, lumen_poller, iteration_poller, digest_poller, failed_run_watcher, audit_channel, _initialized
     log.info("Shutting down bridge...")
 
     # Post shutdown message while connection is still alive
@@ -515,6 +530,7 @@ async def shutdown_bridge() -> None:
         ("lumen_poller", lumen_poller),
         ("iteration_poller", iteration_poller),
         ("digest_poller", digest_poller),
+        ("failed_run_watcher", failed_run_watcher),
     ]:
         if component is not None:
             try:
@@ -542,6 +558,7 @@ async def shutdown_bridge() -> None:
     lumen_poller = None
     iteration_poller = None
     digest_poller = None
+    failed_run_watcher = None
     audit_channel = None
     _initialized = False
 

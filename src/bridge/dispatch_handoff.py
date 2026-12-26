@@ -239,6 +239,21 @@ def _pr_identity(event: dict, owners: frozenset[str]) -> tuple[str, int] | None:
     return repo, number
 
 
+def handoff_pr(content: Any, user_id: int, owners: frozenset[str]) -> tuple[str, int] | None:
+    """The PR a handoff message to ``user_id`` names; ``None`` if it is not one.
+
+    Reads back what :func:`handoff_text` wrote, with the same validation.
+    """
+    if not isinstance(content, str):
+        return None
+    match = re.match(
+        rf"<@{user_id}> Vigil reports a stalled draft PR: ([^\s#]+)#([0-9]{{1,8}}) has ", content
+    )
+    if match is None:
+        return None
+    return _pr_identity({"repo": match.group(1), "number": int(match.group(2))}, owners)
+
+
 def handoff_text(
     event: Any, config: HandoffConfig | None, route: HandoffRoute | None = None
 ) -> str | None:
