@@ -380,11 +380,13 @@ class WSEventSubscriber:
         label_cache: AgentLabelCache | None = None,
         handoff_channel: Optional[discord.TextChannel] = None,
         handoff_config: HandoffConfig | None = None,
+        handoff_family_channels: dict[str, discord.TextChannel] | None = None,
     ) -> None:
         self.ws_url = ws_url_from_http(governance_url)
         # Dispatch handoff (bridge/dispatch_handoff.py). Both None = off.
         self.handoff_channel = handoff_channel
         self.handoff_config = handoff_config
+        self.handoff_family_channels = handoff_family_channels or {}
         self.gov = gov_client
         # Names a subject that arrives with only an agent_id; None leaves the
         # UUID fragment.
@@ -627,7 +629,9 @@ class WSEventSubscriber:
             # post (SendQueue) and must not be lost with the routine copy.
         # A qualifying finding is also addressed to a dispatch agent. The
         # delivery cache makes this one post with the REST poller's copy.
-        handoff = handoff_outgoing(event, self.handoff_channel, self.handoff_config)
+        handoff = handoff_outgoing(
+            event, self.handoff_channel, self.handoff_config, self.handoff_family_channels
+        )
         if handoff is not None:
             try:
                 self._send_queue.put_nowait(handoff)
@@ -635,7 +639,7 @@ class WSEventSubscriber:
                 await self._record_receipt(
                     "bridge.delivery_failed",
                     source_event=event,
-                    channel=self.handoff_channel,
+                    channel=handoff.channel,
                     reason="send_queue_full",
                 )
         # Findings were routed to their one channel above (#alerts when they

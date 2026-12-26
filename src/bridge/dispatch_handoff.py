@@ -23,7 +23,16 @@ Rules this module holds to:
   number, and the author signature (a UUID and a restricted model string).
   The finding's free-text ``message`` and its ``url`` are never copied in; the
   link is rebuilt from the repository and number.
-* **One mention.** Exactly one user id, the configured one. ``@everyone``,
+* **Author's family first.** With ``BRIDGE_DISPATCH_HANDOFF_FAMILY_ROUTES``
+  set, a PR goes to the dispatch bot of the model family that wrote it: a fix
+  from that family adds no second author family, so the other families still
+  count as reviewers. No route, an unknown model or an unavailable bot means
+  the default bot, which is asked for a diagnosis only. The model string is
+  self-reported in the PR body, so it only ever picks between configured bots.
+* **A fix only with proof of origin.** The author's family is invited to fix
+  the PR only when the Vigil UUID below is pinned; otherwise every handoff
+  stops at a diagnosis.
+* **One mention.** Exactly one user id, a configured one. ``@everyone``,
   ``@here`` and roles are pinned off.
 * **Once per finding.** The post goes through the same per-destination
   delivery cache as every finding, so the REST and WebSocket copies of one
@@ -56,7 +65,8 @@ downstream (dispatch caps starts per trusted bot per hour).
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 import discord
@@ -78,6 +88,31 @@ _UUID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
 _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
+_ROUTE_RE = re.compile(r"([a-z]+)=([0-9]{5,25}):([0-9]{5,25})")
+
+# Model id prefix -> review family. A model not listed here is unclassified.
+_FAMILY_PREFIXES = (
+    ("claude-", "anthropic"),
+    ("gpt-", "openai"),
+    ("gemini-", "google"),
+)
+FAMILIES = frozenset(family for _, family in _FAMILY_PREFIXES)
+
+
+def model_family(model: Any) -> str | None:
+    """The review family of a model id, or ``None`` when it is not a known one."""
+    if not isinstance(model, str) or _MODEL_RE.fullmatch(model) is None:
+        return None
+    name = model.lower()
+    return next((fam for prefix, fam in _FAMILY_PREFIXES if name.startswith(prefix)), None)
+
+
+@dataclass(frozen=True)
+class HandoffRoute:
+    """Where one family's dispatch bot listens, and its user id."""
+
+    channel_id: int
+    user_id: int
 
 
 @dataclass(frozen=True)
@@ -89,6 +124,24 @@ class HandoffConfig:
     user_id: int
     owners: frozenset[str]
     vigil_agent_uuid: str | None = None
+    family_routes: Mapping[str, HandoffRoute] = field(default_factory=dict)
+
+
+def parse_family_routes(raw: str | None) -> dict[str, HandoffRoute] | None:
+    """Parse ``family=channel_id:user_id,...``; ``None`` when malformed.
+
+    Empty means no routes. An unknown family, a repeated one or any bad entry
+    makes the whole setting malformed, as with the owners list.
+    """
+    if not (raw or "").strip():
+        return {}
+    routes: dict[str, HandoffRoute] = {}
+    for entry in raw.split(","):
+        match = _ROUTE_RE.fullmatch(entry.strip())
+        if match is None or match.group(1) not in FAMILIES or match.group(1) in routes:
+            return None
+        routes[match.group(1)] = HandoffRoute(int(match.group(2)), int(match.group(3)))
+    return routes
 
 
 def parse_vigil_agent_uuid(vigil_agent_uuid: str | None) -> tuple[bool, str | None]:
@@ -115,6 +168,7 @@ def parse_config(
     mention: str | None,
     owners: str | None,
     vigil_agent_uuid: str | None = None,
+    family_routes: str | None = None,
 ) -> HandoffConfig | None:
     """Validate the handoff settings; ``None`` (handoff off) unless all are good.
 
@@ -123,7 +177,8 @@ def parse_config(
     repositories may be handed off; there is no wildcard. ``vigil_agent_uuid``
     is optional: only ``None`` or exact ``""`` leaves provenance unpinned; a
     valid canonical UUID is normalized to lowercase, and any other value
-    (including whitespace-only) disables handoff fail-closed.
+    (including whitespace-only) disables handoff fail-closed. So does a
+    malformed ``family_routes``.
     """
     raw_channel = (channel_id or "").strip()
     if _CHANNEL_RE.fullmatch(raw_channel) is None:
@@ -139,6 +194,9 @@ def parse_config(
     valid_vigil_uuid, normalized_vigil_uuid = parse_vigil_agent_uuid(vigil_agent_uuid)
     if not valid_vigil_uuid:
         return None
+    routes = parse_family_routes(family_routes)
+    if routes is None:
+        return None
     user_id = int(match.group(1))
     return HandoffConfig(
         channel_id=int(raw_channel),
@@ -146,6 +204,7 @@ def parse_config(
         user_id=user_id,
         owners=frozenset(o.lower() for o in entries),
         vigil_agent_uuid=normalized_vigil_uuid,
+        family_routes=routes,
     )
 
 
@@ -178,13 +237,18 @@ def _pr_identity(event: dict, owners: frozenset[str]) -> tuple[str, int] | None:
     return repo, number
 
 
-def handoff_text(event: Any, config: HandoffConfig | None) -> str | None:
+def handoff_text(
+    event: Any, config: HandoffConfig | None, route: HandoffRoute | None = None
+) -> str | None:
     """The handoff message for ``event``, or ``None`` if it gets none.
 
     ``None`` for every event that is not exactly Vigil's per-PR stalled
     draft-PR finding with a well-formed, allowlisted repository and number
     (and, when ``config.vigil_agent_uuid`` is set, server-verified actor
     provenance matching that UUID).
+
+    ``route`` is the author family's bot. It is mentioned instead of the
+    default one and, when provenance is pinned, may fix the PR.
     """
     if config is None or not isinstance(event, dict):
         return None
@@ -211,30 +275,61 @@ def handoff_text(event: Any, config: HandoffConfig | None) -> str | None:
     else:
         author = "The PR body carries no agent signature."
 
+    rules = (
+        "Please find out why its CI is failing and what would fix it. Follow that "
+        "repository's ownership rules: if the PR is not yours to change, do not "
+        "push to its branch; leave the diagnosis as a comment on the PR. "
+    )
+    if route is not None and config.vigil_agent_uuid:
+        rules = (
+            "Your model family wrote this PR. Please find out why its CI is failing "
+            "and, if that repository's rules let you take the PR over, fix it on its "
+            "branch and keep the original author's credit. If they do not, leave the "
+            "diagnosis as a comment on the PR. "
+        )
+    elif config.family_routes:
+        rules = (
+            "Please find out why its CI is failing and what would fix it. Diagnose "
+            "only: do not push to its branch. Leave the diagnosis as a comment on "
+            "the PR. "
+        )
+    mention = f"<@{route.user_id}>" if route is not None else config.mention
+
     return (
-        f"{config.mention} Vigil reports a stalled draft PR: {repo}#{number} has "
+        f"{mention} Vigil reports a stalled draft PR: {repo}#{number} has "
         "failing CI that nothing has re-run or fixed for over half a day.\n"
         f"https://github.com/{repo}/pull/{number}\n"
         f"{author}\n"
-        "Please find out why its CI is failing and what would fix it. Follow that "
-        "repository's ownership rules: if the PR is not yours to change, do not "
-        "push to its branch; leave the diagnosis as a comment on the PR. Do not "
-        "merge it or mark it ready.\n"
+        f"{rules}Do not merge it or mark it ready.\n"
         "(Sent by the Discord bridge. Only the repository, PR number and signature "
         "above come from the finding; the rest is fixed text.)"
     )
 
 
 def handoff_outgoing(
-    event: Any, channel: Any, config: HandoffConfig | None
+    event: Any,
+    channel: Any,
+    config: HandoffConfig | None,
+    family_channels: Mapping[str, Any] | None = None,
 ) -> Outgoing | None:
     """A queueable handoff post for ``event``, or ``None``.
+
+    ``family_channels`` holds the resolved channel of each family route whose
+    bot checked out at startup; a family missing from it uses the default bot.
 
     ``channel`` is the resolved handoff channel; ``None`` (not found, or not a
     text channel) disables the handoff whatever the config says.
     """
     if channel is None or config is None or not isinstance(event, dict):
         return None
+    family = model_family(event.get("author_model"))
+    route = config.family_routes.get(family) if family else None
+    if route is not None:
+        family_channel = (family_channels or {}).get(family)
+        if family_channel is None:
+            route = None
+        else:
+            channel = family_channel
     # Only a finding the delivery cache can deduplicate is handed off. Without
     # an event id, a timestamp and a channel id the cache sends every copy, so
     # the REST and WebSocket copies would each start an agent run.
@@ -244,7 +339,7 @@ def handoff_outgoing(
         or not isinstance(getattr(channel, "id", None), int)
     ):
         return None
-    text = handoff_text(event, config)
+    text = handoff_text(event, config, route)
     if text is None:
         return None
     return Outgoing(
@@ -256,6 +351,6 @@ def handoff_outgoing(
             everyone=False,
             roles=False,
             replied_user=False,
-            users=[discord.Object(id=config.user_id)],
+            users=[discord.Object(id=route.user_id if route else config.user_id)],
         ),
     )

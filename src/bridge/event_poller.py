@@ -72,11 +72,13 @@ class EventPoller:
         embodied_channel: discord.TextChannel | None = None,
         handoff_channel: discord.TextChannel | None = None,
         handoff_config: HandoffConfig | None = None,
+        handoff_family_channels: dict[str, discord.TextChannel] | None = None,
     ) -> None:
         self.gov = gov_client
         # Dispatch handoff (bridge/dispatch_handoff.py). Both None = off.
         self.handoff_channel = handoff_channel
         self.handoff_config = handoff_config
+        self.handoff_family_channels = handoff_family_channels or {}
         # Reads the subject agent's governance tags for resident-only and
         # embodied routing. None disables both (every event posts as before).
         self.tag_resolver = tag_resolver
@@ -424,7 +426,9 @@ class EventPoller:
 
     async def _enqueue_handoff(self, event: dict) -> None:
         """Also address a qualifying finding to a dispatch agent, if configured."""
-        item = handoff_outgoing(event, self.handoff_channel, self.handoff_config)
+        item = handoff_outgoing(
+            event, self.handoff_channel, self.handoff_config, self.handoff_family_channels
+        )
         if item is None:
             return
         try:
@@ -434,7 +438,7 @@ class EventPoller:
             await self._record_receipt(
                 "bridge.delivery_failed",
                 source_event=event,
-                channel=self.handoff_channel,
+                channel=item.channel,
                 reason="send_queue_full",
             )
 

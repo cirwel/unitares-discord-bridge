@@ -58,7 +58,14 @@ LUMEN_OFFLINE_MENTION = os.environ.get("LUMEN_OFFLINE_MENTION", "").strip()
 #                                             handed off (a malformed non-empty
 #                                             value disables handoff fail-closed;
 #                                             unset preserves legacy behavior)
-# The dispatch bot must also list this bridge's bot id in its own
+#   BRIDGE_DISPATCH_HANDOFF_FAMILY_ROUTES     optional: send a PR to the dispatch
+#                                             bot of the family that wrote it,
+#                                             "openai=<channel id>:<bot user id>,..."
+#                                             (anthropic, openai, google); others
+#                                             use the default bot above, diagnosis
+#                                             only. A malformed value disables
+#                                             handoff.
+# Each dispatch bot must also list this bridge's bot id in its own
 # DISPATCH_TRIGGER_BOT_IDS, or the post starts nothing. Each handoff starts an
 # agent run, so this is a spend switch as well as a routing one.
 DISPATCH_HANDOFF_CHANNEL_ID = os.environ.get("BRIDGE_DISPATCH_HANDOFF_CHANNEL_ID", "").strip()
@@ -69,6 +76,9 @@ DISPATCH_HANDOFF_REPO_OWNERS = os.environ.get("BRIDGE_DISPATCH_HANDOFF_REPO_OWNE
 DISPATCH_HANDOFF_VIGIL_AGENT_UUID = os.environ.get(
     "BRIDGE_DISPATCH_HANDOFF_VIGIL_AGENT_UUID", ""
 )
+DISPATCH_HANDOFF_FAMILY_ROUTES = os.environ.get(
+    "BRIDGE_DISPATCH_HANDOFF_FAMILY_ROUTES", ""
+).strip()
 
 # File the bridge writes its own log to, through a WatchedFileHandler that
 # reopens the path after newsyslog renames it. Unset (the default) logs to
