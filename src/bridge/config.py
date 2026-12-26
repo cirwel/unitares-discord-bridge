@@ -76,9 +76,10 @@ DISPATCH_HANDOFF_REPO_OWNERS = os.environ.get("BRIDGE_DISPATCH_HANDOFF_REPO_OWNE
 DISPATCH_HANDOFF_VIGIL_AGENT_UUID = os.environ.get(
     "BRIDGE_DISPATCH_HANDOFF_VIGIL_AGENT_UUID", ""
 )
+# Raw for the same reason: whitespace-only is malformed, not unset.
 DISPATCH_HANDOFF_FAMILY_ROUTES = os.environ.get(
     "BRIDGE_DISPATCH_HANDOFF_FAMILY_ROUTES", ""
-).strip()
+)
 
 # File the bridge writes its own log to, through a WatchedFileHandler that
 # reopens the path after newsyslog renames it. Unset (the default) logs to

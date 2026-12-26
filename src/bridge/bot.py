@@ -162,16 +162,22 @@ def _load_handoff_config() -> HandoffConfig | None:
     return None
 
 
-async def _is_other_bot(user_id: int) -> bool:
-    """True when ``user_id`` is a bot other than this one; False if unknown."""
+async def _is_other_bot(ch: discord.TextChannel, user_id: int) -> bool:
+    """True when ``user_id`` is another bot that can read ``ch``; False if unknown.
+
+    Looked up as a server member, not a Discord user: an account that has left
+    the server still exists, but a mention of it starts nothing.
+    """
     try:
-        target = await asyncio.wait_for(bot.fetch_user(user_id), timeout=5.0)
+        target = await asyncio.wait_for(ch.guild.fetch_member(user_id), timeout=5.0)
+        return (
+            bool(target.bot)
+            and (bot.user is None or target.id != bot.user.id)
+            and bool(ch.permissions_for(target).view_channel)
+        )
     except Exception as exc:  # noqa: BLE001 - unverifiable target disables it
-        log.warning("Dispatch handoff: could not look up the mentioned user: %r", exc)
+        log.warning("Dispatch handoff: could not look up the mentioned bot: %r", exc)
         return False
-    return bool(getattr(target, "bot", False)) and (
-        bot.user is None or target.id != bot.user.id
-    )
 
 
 async def _resolve_family_channels(
@@ -187,7 +193,7 @@ async def _resolve_family_channels(
         if (
             not isinstance(ch, discord.TextChannel)
             or (alerts_ch is not None and ch.id == alerts_ch.id)
-            or not await _is_other_bot(route.user_id)
+            or not await _is_other_bot(ch, route.user_id)
         ):
             log.warning("Dispatch handoff: %s route unusable — using the default bot", family)
             return None
@@ -295,7 +301,7 @@ async def on_ready():
             # would ping them on every stalled PR, and our own would address
             # ourselves. Checked last and bounded, so a slow lookup for an
             # optional feature cannot hold up the event feeds for long.
-            if await _is_other_bot(handoff_config.user_id):
+            if await _is_other_bot(ch, handoff_config.user_id):
                 handoff_ch = ch
                 handoff_family_chs = await _resolve_family_channels(handoff_config, alerts_ch)
                 log.info(
@@ -306,7 +312,7 @@ async def on_ready():
                 )
             else:
                 log.warning(
-                    "BRIDGE_DISPATCH_HANDOFF_MENTION does not name another bot — "
+                    "BRIDGE_DISPATCH_HANDOFF_MENTION does not name another bot in that channel — "
                     "dispatch handoff disabled"
                 )
                 handoff_config = None

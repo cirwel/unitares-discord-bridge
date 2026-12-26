@@ -34,8 +34,8 @@ Rules this module holds to:
   stops at a diagnosis.
 * **One mention.** Exactly one user id, a configured one. ``@everyone``,
   ``@here`` and roles are pinned off.
-* **Once per finding.** The post goes through the same per-destination
-  delivery cache as every finding, so the REST and WebSocket copies of one
+* **Once per finding.** The post goes through the same delivery cache as every
+  finding, keyed without its channel, so the REST and WebSocket copies of one
   finding produce one handoff, across restarts.
 
 What this establishes about finding origin depends on
@@ -130,10 +130,10 @@ class HandoffConfig:
 def parse_family_routes(raw: str | None) -> dict[str, HandoffRoute] | None:
     """Parse ``family=channel_id:user_id,...``; ``None`` when malformed.
 
-    Empty means no routes. An unknown family, a repeated one or any bad entry
+    Unset or exactly empty means no routes. An unknown family, a repeated one or any bad entry
     makes the whole setting malformed, as with the owners list.
     """
-    if not (raw or "").strip():
+    if raw is None or raw == "":
         return {}
     routes: dict[str, HandoffRoute] = {}
     for entry in raw.split(","):
@@ -322,7 +322,11 @@ def handoff_outgoing(
     """
     if channel is None or config is None or not isinstance(event, dict):
         return None
-    family = model_family(event.get("author_model"))
+    # The model counts only as part of a signature: without a valid agent UUID
+    # the text calls the PR unsigned, and an unsigned PR is diagnosis only.
+    uuid = event.get("author_agent_uuid")
+    signed = isinstance(uuid, str) and _UUID_RE.fullmatch(uuid) is not None
+    family = model_family(event.get("author_model")) if signed else None
     route = config.family_routes.get(family) if family else None
     if route is not None:
         family_channel = (family_channels or {}).get(family)

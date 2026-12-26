@@ -441,12 +441,13 @@ def _patch_bot_handoff_env(
     mention: str = "",
     owners: str = "",
     vigil_uuid: str = "",
+    routes: str = "",
 ) -> None:
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_CHANNEL_ID", channel)
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_MENTION", mention)
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_REPO_OWNERS", owners)
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_VIGIL_AGENT_UUID", vigil_uuid)
-    monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_FAMILY_ROUTES", "")
+    monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_FAMILY_ROUTES", routes)
 
 
 def test_bot_load_handoff_config_passes_vigil_uuid(monkeypatch, caplog):
@@ -461,6 +462,17 @@ def test_bot_load_handoff_config_passes_vigil_uuid(monkeypatch, caplog):
         cfg = bot_module._load_handoff_config()
     assert cfg == HandoffConfig(424242, f"<@{BOT}>", BOT, frozenset({"acmeco"}), VIGIL_UUID)
     assert caplog.records == []
+
+
+def test_bot_load_handoff_config_passes_family_routes(monkeypatch, caplog):
+    env = {"channel": "424242", "mention": f"<@{BOT}>", "owners": "acmeco"}
+    _patch_bot_handoff_env(monkeypatch, **env, routes=f"openai=12345:{CODEX_BOT}")
+    cfg = bot_module._load_handoff_config()
+    assert cfg.family_routes == {"openai": HandoffRoute(12345, CODEX_BOT)}
+    _patch_bot_handoff_env(monkeypatch, **env, routes="   ")
+    with caplog.at_level("WARNING", logger="bridge"):
+        assert bot_module._load_handoff_config() is None
+    assert "family routes" in caplog.text
 
 
 @pytest.mark.parametrize("bad_uuid", ["not-a-uuid", "   "])
@@ -542,7 +554,7 @@ def test_parse_family_routes():
 @pytest.mark.parametrize("raw", [
     "openai", "openai=12345", "openai=12345:67890,", "nous=12345:67890",
     "openai=12345:67890,openai=22345:77890", "openai=12345:<@67890>",
-    "openai=12345:67890\nx", "openai=١٢٣٤٥:67890",
+    "openai=12345:67890\nx", "openai=١٢٣٤٥:67890", "   ", "\t\n",
 ])
 def test_malformed_routes_disable_the_handoff(raw):
     assert parse_family_routes(raw) is None
@@ -563,20 +575,27 @@ def test_author_family_bot_is_asked_and_may_fix():
     assert "Do not merge it or mark it ready." in item.content
 
 
-@pytest.mark.parametrize("model, channels", [
-    ("gpt-6.3-astra", {}),                 # route's bot not usable at startup
-    ("gemini-4-neon-high", {"openai": 1}),  # known family, no route
-    ("glm-5.3", {"openai": 1}),             # unclassified
-    (None, {"openai": 1}),                 # unsigned
+DIAGNOSE_ONLY = "Diagnose only: do not push to its branch."
+
+
+@pytest.mark.parametrize("model, author, channels", [
+    ("gpt-6.3-astra", UUID, {}),                 # route's bot not usable at startup
+    ("gemini-4-neon-high", UUID, {"openai": 1}),  # known family, no route
+    ("glm-5.3", UUID, {"openai": 1}),             # unclassified
+    (None, UUID, {"openai": 1}),                 # no model
+    ("gpt-6.3-astra", None, {"openai": 1}),       # a model but no signature
+    ("gpt-6.3-astra", "", {"openai": 1}),
+    ("gpt-6.3-astra", "not-a-uuid", {"openai": 1}),
 ])
-def test_no_usable_route_means_default_bot_and_diagnosis_only(model, channels):
+def test_no_usable_route_means_default_bot_and_diagnosis_only(model, author, channels):
     default = _channel("beam-claude", 42)
     item = handoff_outgoing(
-        _finding(author_model=model, **VERIFIED), default, CFG_ROUTED, channels,
+        _finding(author_model=model, author_agent_uuid=author, **VERIFIED),
+        default, CFG_ROUTED, channels,
     )
     assert item.channel is default
     assert [u.id for u in item.allowed_mentions.users] == [BOT]
-    assert "do not push to its branch" in item.content
+    assert DIAGNOSE_ONLY in item.content
     assert "fix it on its branch" not in item.content
 
 
@@ -587,17 +606,44 @@ def test_unpinned_provenance_never_invites_a_fix():
         {"openai": _channel("dispatch-codex", 43)},
     )
     assert item.channel.id == 43
-    assert "do not push to its branch" in item.content
+    assert DIAGNOSE_ONLY in item.content
 
 
 @pytest.mark.asyncio
-async def test_only_a_text_channel_with_another_bot_becomes_a_route(monkeypatch):
-    chans = {43: _channel("dispatch-codex", 43), 3: _channel("alerts", 3), 45: _channel("p", 45)}
-    users = {CODEX_BOT: MagicMock(id=CODEX_BOT, bot=True), 999: MagicMock(id=999, bot=False)}
+async def test_rerouted_replay_of_a_finding_starts_no_second_run():
+    """WS posts to the family channel; after a restart REST resolves the default."""
+    rows: dict = {}
+    store = MagicMock()
+    store.get_finding_delivery = AsyncMock(side_effect=rows.get)
+    store.put_finding_delivery = AsyncMock(side_effect=rows.__setitem__)
+    default, codex = _channel("beam-claude", 42), _channel("dispatch-codex", 43)
+    event = _finding(author_model="gpt-6.3-astra", **VERIFIED)
+    for channels in ({"openai": codex}, {}):
+        item = handoff_outgoing(event, default, CFG_ROUTED, channels)
+        await FindingDeliveryCache(store=store).send(
+            item.channel, item.embed, item.source_event, **item.send_kwargs()
+        )
+    assert codex.send.await_count == 1
+    assert default.send.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_only_a_channel_the_other_bot_can_read_becomes_a_route(monkeypatch):
+    members = {CODEX_BOT: MagicMock(id=CODEX_BOT, bot=True), 999: MagicMock(id=999, bot=False)}
+
+    def channel(name, cid, *, readable=True):
+        ch = _channel(name, cid)
+        ch.guild.fetch_member = AsyncMock(side_effect=lambda uid: members[uid])
+        ch.permissions_for.return_value = MagicMock(view_channel=readable)
+        return ch
+
+    chans = {
+        43: channel("dispatch-codex", 43), 3: channel("alerts", 3),
+        45: channel("private", 45, readable=False),
+    }
     fake = MagicMock()
     fake.user = MagicMock(id=1)
     fake.get_channel = chans.get
-    fake.fetch_user = AsyncMock(side_effect=lambda uid: users[uid])
     monkeypatch.setattr(bot_module, "bot", fake)
 
     async def resolve(channel_id, user_id):
@@ -610,8 +656,11 @@ async def test_only_a_text_channel_with_another_bot_becomes_a_route(monkeypatch)
     assert await resolve(43, CODEX_BOT) == {"openai": chans[43]}
     assert await resolve(44, CODEX_BOT) == {}   # no such channel
     assert await resolve(3, CODEX_BOT) == {}    # #alerts
-    assert await resolve(45, 999) == {}         # a person
-    assert await resolve(45, 12345) == {}       # lookup failed
+    assert await resolve(45, CODEX_BOT) == {}   # the bot cannot read it
+    assert await resolve(43, 999) == {}         # a person
+    assert await resolve(43, 12345) == {}       # not in the server
+    fake.user = MagicMock(id=CODEX_BOT)
+    assert await resolve(43, CODEX_BOT) == {}   # this bot itself
 
 
 @pytest.mark.asyncio

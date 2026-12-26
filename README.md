@@ -184,8 +184,9 @@ started to look at the PR:
 **Which bot is asked:** with family routes set, the PR body's signed model picks
 the bot, because a fix from the author's own family keeps the other families
 free to review. That bot may fix the PR, but only when the Vigil UUID is also
-pinned. An unsigned PR, an unknown model, or a family whose bot could not be
-found at startup goes to the default bot, for a diagnosis only. A bot that is
+pinned. An unsigned PR, an unknown model, a family with no route, or a family
+whose bot was not found in its channel at startup goes to the default bot, for a
+diagnosis only. So the default bot's own family needs a route too. A bot that is
 found but offline or out of quota is not detected.
 
 Each dispatch bot must also list this bridge's bot id in its own
