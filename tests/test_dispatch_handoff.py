@@ -535,6 +535,7 @@ VERIFIED = {"provenance_verified": True, "verified_actor_agent_uuid": VIGIL_UUID
     ("gemini-4-neon-high", "google"),
     ("glm-5.3", None),
     ("not-claude-1", None),
+    ("gpt-", None),
     ("claude-x <@1>", None),
     ("", None),
     (None, None),
@@ -599,10 +600,11 @@ def test_no_usable_route_means_default_bot_and_diagnosis_only(model, author, cha
     assert "fix it on its branch" not in item.content
 
 
-def test_unpinned_provenance_never_invites_a_fix():
+@pytest.mark.parametrize("stamped", [{}, VERIFIED])
+def test_unpinned_provenance_never_invites_a_fix(stamped):
     cfg = HandoffConfig(42, f"<@{BOT}>", BOT, frozenset({"acmeco"}), None, ROUTES)
     item = handoff_outgoing(
-        _finding(author_model="gpt-6.3-astra"), _channel("beam-claude", 42), cfg,
+        _finding(author_model="gpt-6.3-astra", **stamped), _channel("beam-claude", 42), cfg,
         {"openai": _channel("dispatch-codex", 43)},
     )
     assert item.channel.id == 43
@@ -631,15 +633,19 @@ async def test_rerouted_replay_of_a_finding_starts_no_second_run():
 async def test_only_a_channel_the_other_bot_can_read_becomes_a_route(monkeypatch):
     members = {CODEX_BOT: MagicMock(id=CODEX_BOT, bot=True), 999: MagicMock(id=999, bot=False)}
 
-    def channel(name, cid, *, readable=True):
+    def channel(name, cid, *, readable=True, writable=True):
         ch = _channel(name, cid)
         ch.guild.fetch_member = AsyncMock(side_effect=lambda uid: members[uid])
-        ch.permissions_for.return_value = MagicMock(view_channel=readable)
+        ch.permissions_for.side_effect = lambda who: (
+            MagicMock(send_messages=writable) if who is ch.guild.me
+            else MagicMock(view_channel=readable)
+        )
         return ch
 
     chans = {
         43: channel("dispatch-codex", 43), 3: channel("alerts", 3),
         45: channel("private", 45, readable=False),
+        46: channel("read-only", 46, writable=False),
     }
     fake = MagicMock()
     fake.user = MagicMock(id=1)
@@ -657,6 +663,7 @@ async def test_only_a_channel_the_other_bot_can_read_becomes_a_route(monkeypatch
     assert await resolve(44, CODEX_BOT) == {}   # no such channel
     assert await resolve(3, CODEX_BOT) == {}    # #alerts
     assert await resolve(45, CODEX_BOT) == {}   # the bot cannot read it
+    assert await resolve(46, CODEX_BOT) == {}   # this bridge cannot post there
     assert await resolve(43, 999) == {}         # a person
     assert await resolve(43, 12345) == {}       # not in the server
     fake.user = MagicMock(id=CODEX_BOT)

@@ -104,7 +104,7 @@ def model_family(model: Any) -> str | None:
     if not isinstance(model, str) or _MODEL_RE.fullmatch(model) is None:
         return None
     name = model.lower()
-    return next((fam for prefix, fam in _FAMILY_PREFIXES if name.startswith(prefix)), None)
+    return next((fam for prefix, fam in _FAMILY_PREFIXES if name.startswith(prefix) and name != prefix), None)
 
 
 @dataclass(frozen=True)

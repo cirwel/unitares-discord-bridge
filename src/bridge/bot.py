@@ -193,6 +193,8 @@ async def _resolve_family_channels(
         if (
             not isinstance(ch, discord.TextChannel)
             or (alerts_ch is not None and ch.id == alerts_ch.id)
+            # A post refused for permissions is dropped, not rerouted.
+            or not ch.permissions_for(ch.guild.me).send_messages
             or not await _is_other_bot(ch, route.user_id)
         ):
             log.warning("Dispatch handoff: %s route unusable — using the default bot", family)

@@ -189,6 +189,10 @@ whose bot was not found in its channel at startup goes to the default bot, for a
 diagnosis only. So the default bot's own family needs a route too. A bot that is
 found but offline or out of quota is not detected.
 
+Each bot, the default one included, must be a server member that can read its
+channel when the bridge starts; if that lookup fails, its route is off until
+the next restart.
+
 Each dispatch bot must also list this bridge's bot id in its own
 `DISPATCH_TRIGGER_BOT_IDS`; otherwise the message starts nothing. Each handoff
 starts an agent run, so turning this on is a spending decision.
