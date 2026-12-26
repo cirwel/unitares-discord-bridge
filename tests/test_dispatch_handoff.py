@@ -281,7 +281,7 @@ async def test_handoff_and_embed_in_the_same_channel_are_both_sent():
 # --- the poller queues it beside the finding's own post -----------------------
 
 
-def _poller(events, *, handoff: bool):
+def _poller(events, *, handoff: bool, config=CFG, family_channels=None):
     gov = MagicMock()
     gov.fetch_events = AsyncMock(return_value=events)
     gov.record_bridge_event = AsyncMock(return_value=True)
@@ -293,7 +293,8 @@ def _poller(events, *, handoff: bool):
         gov, cache, _channel("activity", 1), _channel("signals", 2), _channel("alerts", 3),
         residents_channel=_channel("residents", 4),
         handoff_channel=_channel("beam-claude", 42) if handoff else None,
-        handoff_config=CFG if handoff else None,
+        handoff_config=config if handoff else None,
+        handoff_family_channels=family_channels,
     )
     queued: list = []
     poller._message_queue.put_nowait = queued.append
@@ -674,9 +675,9 @@ async def test_only_a_channel_the_other_bot_can_read_becomes_a_route(monkeypatch
 async def test_poller_and_ws_send_to_the_family_channel():
     event = _finding(author_model="gpt-6.3-astra", **VERIFIED)
     codex = _channel("dispatch-codex", 43)
-    poller, queued = _poller([event], handoff=True)
-    poller.handoff_config = CFG_ROUTED
-    poller.handoff_family_channels = {"openai": codex}
+    poller, queued = _poller(
+        [event], handoff=True, config=CFG_ROUTED, family_channels={"openai": codex},
+    )
     await poller._enqueue_handoff(event)
     assert [item.channel for item in queued] == [codex]
 

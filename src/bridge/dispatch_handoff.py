@@ -27,8 +27,10 @@ Rules this module holds to:
   set, a PR goes to the dispatch bot of the model family that wrote it: a fix
   from that family adds no second author family, so the other families still
   count as reviewers. No route, an unknown model or an unavailable bot means
-  the default bot, which is asked for a diagnosis only. The model string is
-  self-reported in the PR body, so it only ever picks between configured bots.
+  the default bot, which is asked for a diagnosis only. The signature
+  is self-reported in the PR body and can be forged. It picks between
+  configured bots and, with the pin below, between the diagnosis and the fix
+  wording; whether a fix is allowed stays with the repository's own rules.
 * **A fix only with proof of origin.** The author's family is invited to fix
   the PR only when the Vigil UUID below is pinned; otherwise every handoff
   stops at a diagnosis.
