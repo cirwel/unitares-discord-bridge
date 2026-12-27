@@ -1,10 +1,11 @@
-"""When a family bot's run on a handoff fails, ask the default bot to diagnose.
+"""When a bot's run on a handoff fails, ask another bot to diagnose.
 
 A handoff (``bridge.dispatch_handoff``) is posted once per stall. If the bot it
 names runs out of quota halfway, nothing retries: on 2026-12-26 the first real
 one ended that way after eight minutes. This module re-reads the bridge's own
 recent handoffs and, for one whose run failed, posts one diagnosis-only request
-to the default bot.
+to the default bot, or to the configured backup family's bot when the run that
+failed was the default bot's own.
 
 What counts as failed, from how dispatch_beam marks a request:
 
@@ -17,8 +18,9 @@ What counts as failed, from how dispatch_beam marks a request:
 
 It stays out when a person has written in the thread: they are dealing with it.
 
-Not covered: a run whose bot died without marking the request, and a failed run
-of the default bot itself, which has no one to fall back to.
+Not covered: a run whose bot died without marking the request, a failed run of
+the default bot when no backup is configured, and a diagnosis request that itself
+fails: one is asked for per handoff, so two failing bots cannot ask each other.
 
 State is Discord's own history plus one row per request, written BEFORE the
 send and never taken back: a crash or a failed send loses that one diagnosis
@@ -54,10 +56,10 @@ _END_NOTICE_RE = re.compile(r"^(❌ run failed|⏱ reaped|🛑 stopped|✅ finis
 _FAILED_NOTICES = frozenset({"❌ run failed", "⏱ reaped"})
 
 
-def fallback_text(repo: str, number: int, config: HandoffConfig) -> str:
-    """The request to the default bot. Fixed text around a validated PR."""
+def fallback_text(repo: str, number: int, user_id: int) -> str:
+    """The request to ``user_id``. Fixed text around a validated PR."""
     return (
-        f"{config.mention} An agent was asked to look at a stalled draft PR, "
+        f"<@{user_id}> An agent was asked to look at a stalled draft PR, "
         f"{repo}#{number}, and its run ended without finishing.\n"
         f"https://github.com/{repo}/pull/{number}\n"
         "Please find out why its CI is failing and what would fix it. Diagnose "
@@ -104,7 +106,11 @@ async def _run_failed(message: Any, user_id: int, fetch_thread: Any) -> bool:
 
 
 class FailedRunWatcher:
-    """Sweeps the family channels for handoffs whose run failed."""
+    """Sweeps the handoff channels for requests whose run failed.
+
+    ``backup_channel`` is the resolved channel of ``config.backup_family``. With
+    ``None`` the default bot's own runs are not watched.
+    """
 
     def __init__(
         self,
@@ -115,21 +121,35 @@ class FailedRunWatcher:
         *,
         self_id: int,
         fetch_thread: Any,
+        backup_channel: Any = None,
         interval: float = SWEEP_INTERVAL_SECONDS,
     ) -> None:
         self.cache = cache
         self.config = config
-        self.default_channel = default_channel
         self.self_id = self_id
         self.fetch_thread = fetch_thread
         self.interval = interval
         self._task: asyncio.Task | None = None
-        # A route to the default bot itself has nobody to fall back to.
+        self.default_target = (default_channel, config.user_id)
+        self.backup_target = None
+        if config.backup_family and backup_channel is not None:
+            self.backup_target = (
+                backup_channel, config.family_routes[config.backup_family].user_id
+            )
+        # Without a backup the default bot has nobody to fall back to.
         self.watched = {
             family: (channel, config.family_routes[family].user_id)
             for family, channel in family_channels.items()
-            if config.family_routes[family].user_id != config.user_id
+            if self._target(config.family_routes[family].user_id) is not None
         }
+        if self.backup_target and self.default_target not in self.watched.values():
+            self.watched["default"] = self.default_target
+
+    def _target(self, failed_user_id: int) -> tuple[Any, int] | None:
+        """The channel and bot to ask when ``failed_user_id``'s run failed."""
+        if failed_user_id == self.config.user_id:
+            return self.backup_target
+        return self.default_target
 
     async def start(self) -> None:
         self._task = create_logged_task(self._loop(), name="handoff-failed-run-watcher")
@@ -164,21 +184,23 @@ class FailedRunWatcher:
 
     async def _check(self, message: Any, user_id: int) -> None:
         pr = handoff_pr(message.content, user_id, self.config.owners)
-        if pr is None:
+        target = self._target(user_id)
+        if pr is None or target is None:
             return
+        channel, target_id = target
         key = f"handoff_fallback:{message.id}"
         if await self.cache.get_kv(key) is not None:
             return
         if not await _run_failed(message, user_id, self.fetch_thread):
             return
         await self.cache.set_kv(key, "claimed")
-        await self.default_channel.send(
-            content=fallback_text(*pr, self.config),
+        await channel.send(
+            content=fallback_text(*pr, target_id),
             # discord.py retries a 5xx itself; the nonce keeps that to one post.
             nonce=f"hf{message.id}",
             allowed_mentions=discord.AllowedMentions(
                 everyone=False, roles=False, replied_user=False,
-                users=[discord.Object(id=self.config.user_id)],
+                users=[discord.Object(id=target_id)],
             ),
         )
-        log.info("Failed-run watcher: %s#%d handed to the default bot for a diagnosis", *pr)
+        log.info("Failed-run watcher: %s#%d handed to bot %d for a diagnosis", *pr, target_id)

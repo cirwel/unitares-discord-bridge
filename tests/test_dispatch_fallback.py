@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
@@ -18,6 +19,7 @@ from bridge.dispatch_handoff import (
     HandoffRoute,
     handoff_pr,
     handoff_text,
+    parse_config,
 )
 
 ME, CLAUDE, GEMINI, PERSON = 1000001, 2000002, 3000003, 4000004
@@ -250,3 +252,67 @@ async def test_refused_mark_on_an_accepted_run_whose_thread_is_gone(cache, mark)
     fetch.side_effect = _not_found()
     await watcher.sweep()
     default.send.assert_not_awaited()
+
+
+BACKED = replace(CFG, backup_family="google")
+UNSIGNED = {k: v for k, v in EVENT.items() if not k.startswith("author_")}
+
+
+def _backed_watcher(cache, requests, *, families=None, cfg=BACKED):
+    default, backup = _channel(requests), _channel([])
+    watcher = FailedRunWatcher(
+        cache, cfg, default,
+        {"anthropic": default, "google": backup} if families is None else families,
+        self_id=ME, fetch_thread=AsyncMock(return_value=_channel([_post(FAILED, CLAUDE)])),
+        backup_channel=backup,
+    )
+    return watcher, default, backup
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", [None, CFG.family_routes["anthropic"]])
+async def test_default_bots_failed_run_asks_the_backup_once(cache, route):
+    text = handoff_text(EVENT if route else UNSIGNED, BACKED, route)
+    request = _post(text, ME, reactions=[("❌", CLAUDE)])
+    watcher, default, backup = _backed_watcher(cache, [request])
+    await watcher.sweep()
+    await watcher.sweep()
+    default.send.assert_not_awaited()
+    backup.send.assert_awaited_once()
+    sent = backup.send.await_args.kwargs
+    assert sent["content"].startswith(f"<@{GEMINI}> ")
+    assert "Diagnose only: do not push" in sent["content"]
+    assert [u.id for u in sent["allowed_mentions"].users] == [GEMINI]
+
+
+@pytest.mark.asyncio
+async def test_default_channel_is_watched_without_a_route_of_its_own(cache):
+    cfg = replace(BACKED, family_routes={"google": CFG.family_routes["google"]})
+    watcher, default, _ = _backed_watcher(cache, [], families={}, cfg=cfg)
+    assert watcher.watched == {"default": (default, CLAUDE)}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_diagnosis_is_not_handed_on(cache):
+    first, _, backup = _backed_watcher(
+        cache, [_post(handoff_text(UNSIGNED, BACKED), ME, reactions=[("❌", CLAUDE)])]
+    )
+    await first.sweep()
+    diagnosis = backup.send.await_args.kwargs["content"]
+    again = _post(diagnosis, ME, reactions=[("❌", GEMINI)], mid=78)
+    watcher, default, _ = _watcher(cache, [again], [_post(FAILED, GEMINI)])
+    await watcher.sweep()
+    default.send.assert_not_awaited()
+
+
+def test_backup_family_must_be_routed_to_another_bot():
+    routes = f"anthropic=4200000:{CLAUDE},google=4300000:{GEMINI}"
+
+    def parse(backup):
+        return parse_config("4200000", f"<@{CLAUDE}>", "acmeco", None, routes, backup)
+
+    assert parse("google").backup_family == "google"
+    assert parse("").backup_family is None and parse(None).backup_family is None
+    assert parse("openai") is None  # no route
+    assert parse("anthropic") is None  # the default bot itself
+    assert parse("Google") is None
