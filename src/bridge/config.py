@@ -65,6 +65,12 @@ LUMEN_OFFLINE_MENTION = os.environ.get("LUMEN_OFFLINE_MENTION", "").strip()
 #                                             use the default bot above, diagnosis
 #                                             only. A malformed value disables
 #                                             handoff.
+#   BRIDGE_DISPATCH_HANDOFF_BACKUP_FAMILY     optional: the family, from the routes
+#                                             above, whose bot is asked for a
+#                                             diagnosis when the default bot's run
+#                                             fails. A family with no route, or
+#                                             routed to the default bot, disables
+#                                             handoff.
 # Each dispatch bot must also list this bridge's bot id in its own
 # DISPATCH_TRIGGER_BOT_IDS, or the post starts nothing. Each handoff starts an
 # agent run, so this is a spend switch as well as a routing one.
@@ -80,6 +86,9 @@ DISPATCH_HANDOFF_VIGIL_AGENT_UUID = os.environ.get(
 DISPATCH_HANDOFF_FAMILY_ROUTES = os.environ.get(
     "BRIDGE_DISPATCH_HANDOFF_FAMILY_ROUTES", ""
 )
+DISPATCH_HANDOFF_BACKUP_FAMILY = os.environ.get(
+    "BRIDGE_DISPATCH_HANDOFF_BACKUP_FAMILY", ""
+).strip()
 
 # File the bridge writes its own log to, through a WatchedFileHandler that
 # reopens the path after newsyslog renames it. Unset (the default) logs to

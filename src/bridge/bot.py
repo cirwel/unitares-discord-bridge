@@ -20,6 +20,7 @@ from bridge.config import (
     AGENT_TAGS_FAILURE_TTL_SECONDS, RESIDENT_AGENT_TAGS, EMBODIED_STATE_CHANNEL,
     BRIDGE_LOG_PATH,
     DISPATCH_HANDOFF_CHANNEL_ID, DISPATCH_HANDOFF_MENTION, DISPATCH_HANDOFF_REPO_OWNERS,
+    DISPATCH_HANDOFF_BACKUP_FAMILY,
     DISPATCH_HANDOFF_FAMILY_ROUTES,
     DISPATCH_HANDOFF_VIGIL_AGENT_UUID,
 )
@@ -140,6 +141,7 @@ def _load_handoff_config() -> HandoffConfig | None:
         DISPATCH_HANDOFF_REPO_OWNERS,
         DISPATCH_HANDOFF_VIGIL_AGENT_UUID,
         DISPATCH_HANDOFF_FAMILY_ROUTES,
+        DISPATCH_HANDOFF_BACKUP_FAMILY,
     )
     if cfg is not None:
         return cfg
@@ -155,11 +157,13 @@ def _load_handoff_config() -> HandoffConfig | None:
         or DISPATCH_HANDOFF_REPO_OWNERS
         or DISPATCH_HANDOFF_VIGIL_AGENT_UUID
         or DISPATCH_HANDOFF_FAMILY_ROUTES
+        or DISPATCH_HANDOFF_BACKUP_FAMILY
     ):
         log.warning(
             "Dispatch handoff settings are incomplete or malformed — handoff "
             "disabled (need a channel id, one <@user> mention and repo owners; "
-            "family routes, if set, as family=channel_id:user_id)"
+            "family routes, if set, as family=channel_id:user_id; a backup family, "
+            "if set, with a route to another bot than the default)"
         )
     return None
 
@@ -414,8 +418,8 @@ async def on_ready():
             f"#{phase_b_ch.name} ({phase_b_ch.id})" if phase_b_ch else "disabled",
         )
 
-    # When a family bot's run on a handoff fails, the default bot is asked for
-    # a diagnosis (bridge/dispatch_fallback.py).
+    # When a bot's run on a handoff fails, another is asked for a diagnosis
+    # (bridge/dispatch_fallback.py).
     # Discord answers a history request without this permission with an empty
     # list, not an error, so such a channel would never show a failure.
     readable_chs = {
@@ -424,10 +428,22 @@ async def on_ready():
     }
     for family in sorted(handoff_family_chs.keys() - readable_chs.keys()):
         log.warning("Failed-run watcher: no Read Message History in the %s channel", family)
-    if event_poller and handoff_config and handoff_ch and readable_chs and bot.user:
+    backup_ch = handoff_family_chs.get(handoff_config.backup_family) if handoff_config else None
+    if handoff_config and handoff_config.backup_family and backup_ch is None:
+        log.warning("Failed-run watcher: backup route unusable — default bot has no fallback")
+    if backup_ch and handoff_ch and not (
+        handoff_ch.permissions_for(handoff_ch.guild.me).read_message_history
+    ):
+        log.warning("Failed-run watcher: no Read Message History in the default channel")
+        backup_ch = None
+    if (
+        event_poller and handoff_config and handoff_ch and bot.user
+        and (readable_chs or backup_ch)
+    ):
         failed_run_watcher = FailedRunWatcher(
             cache, handoff_config, handoff_ch, readable_chs,
             self_id=bot.user.id, fetch_thread=bot.fetch_channel,
+            backup_channel=backup_ch,
         )
         await failed_run_watcher.start()
         log.info(

@@ -127,6 +127,8 @@ class HandoffConfig:
     owners: frozenset[str]
     vigil_agent_uuid: str | None = None
     family_routes: Mapping[str, HandoffRoute] = field(default_factory=dict)
+    # The family whose bot is asked when the default bot's own run fails.
+    backup_family: str | None = None
 
 
 def parse_family_routes(raw: str | None) -> dict[str, HandoffRoute] | None:
@@ -171,6 +173,7 @@ def parse_config(
     owners: str | None,
     vigil_agent_uuid: str | None = None,
     family_routes: str | None = None,
+    backup_family: str | None = None,
 ) -> HandoffConfig | None:
     """Validate the handoff settings; ``None`` (handoff off) unless all are good.
 
@@ -180,7 +183,8 @@ def parse_config(
     is optional: only ``None`` or exact ``""`` leaves provenance unpinned; a
     valid canonical UUID is normalized to lowercase, and any other value
     (including whitespace-only) disables handoff fail-closed. So does a
-    malformed ``family_routes``.
+    malformed ``family_routes``, or a ``backup_family`` that has no route or
+    whose route is the default bot itself.
     """
     raw_channel = (channel_id or "").strip()
     if _CHANNEL_RE.fullmatch(raw_channel) is None:
@@ -200,6 +204,9 @@ def parse_config(
     if routes is None:
         return None
     user_id = int(match.group(1))
+    backup = backup_family or None
+    if backup is not None and (backup not in routes or routes[backup].user_id == user_id):
+        return None
     return HandoffConfig(
         channel_id=int(raw_channel),
         mention=f"<@{user_id}>",
@@ -207,6 +214,7 @@ def parse_config(
         owners=frozenset(o.lower() for o in entries),
         vigil_agent_uuid=normalized_vigil_uuid,
         family_routes=routes,
+        backup_family=backup,
     )
 
 

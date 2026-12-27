@@ -443,12 +443,14 @@ def _patch_bot_handoff_env(
     owners: str = "",
     vigil_uuid: str = "",
     routes: str = "",
+    backup: str = "",
 ) -> None:
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_CHANNEL_ID", channel)
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_MENTION", mention)
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_REPO_OWNERS", owners)
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_VIGIL_AGENT_UUID", vigil_uuid)
     monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_FAMILY_ROUTES", routes)
+    monkeypatch.setattr(bot_module, "DISPATCH_HANDOFF_BACKUP_FAMILY", backup)
 
 
 def test_bot_load_handoff_config_passes_vigil_uuid(monkeypatch, caplog):
@@ -474,6 +476,17 @@ def test_bot_load_handoff_config_passes_family_routes(monkeypatch, caplog):
     with caplog.at_level("WARNING", logger="bridge"):
         assert bot_module._load_handoff_config() is None
     assert "family routes" in caplog.text
+
+
+def test_bot_load_handoff_config_passes_backup_family(monkeypatch, caplog):
+    env = {"channel": "424242", "mention": f"<@{BOT}>", "owners": "acmeco"}
+    env["routes"] = f"openai=12345:{CODEX_BOT}"
+    _patch_bot_handoff_env(monkeypatch, **env, backup="openai")
+    assert bot_module._load_handoff_config().backup_family == "openai"
+    _patch_bot_handoff_env(monkeypatch, **env, backup="google")
+    with caplog.at_level("WARNING", logger="bridge"):
+        assert bot_module._load_handoff_config() is None
+    assert "backup family" in caplog.text
 
 
 @pytest.mark.parametrize("bad_uuid", ["not-a-uuid", "   "])

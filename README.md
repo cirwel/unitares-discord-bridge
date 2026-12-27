@@ -180,6 +180,7 @@ started to look at the PR:
 | `BRIDGE_DISPATCH_HANDOFF_REPO_OWNERS` | GitHub owners whose PRs may be handed off, comma-separated. No wildcard. |
 | `BRIDGE_DISPATCH_HANDOFF_VIGIL_AGENT_UUID` | *(Optional)* Canonical UUID of Vigil's governance agent. When set, only findings with server-verified provenance matching this UUID trigger a handoff; a malformed non-empty value disables handoff fail-closed. |
 | `BRIDGE_DISPATCH_HANDOFF_FAMILY_ROUTES` | *(Optional)* `family=channel_id:bot_user_id`, comma-separated, for `anthropic`, `openai` and `google`. Sends a PR to the dispatch bot of the family that wrote it. A malformed value disables handoff. |
+| `BRIDGE_DISPATCH_HANDOFF_BACKUP_FAMILY` | *(Optional)* One family from the routes above. Its bot is asked for a diagnosis when the default bot's own run fails. A family with no route, or routed to the default bot, disables handoff. |
 
 **Which bot is asked:** with family routes set, the PR body's signed model picks
 the bot, because a fix from the author's own family keeps the other families
@@ -194,8 +195,10 @@ hourly cap), the bridge asks the default bot once for a diagnosis and tells it
 to leave any uncommitted work alone. It checks the last 24 hours of its own
 requests every two minutes. It asks at most once: a crash or failed send loses
 that diagnosis rather than repeating it. It does nothing when the run was stopped with
-`!d stop` or a person has written in the thread. A failed run of the default bot
-has no fallback. The bridge needs Read Message History in each family channel.
+`!d stop` or a person has written in the thread. When the run
+that failed was the default bot's own, the backup family's bot is asked instead;
+with no backup set, nobody is. A failed diagnosis is not handed on again. The
+bridge needs Read Message History in each of these channels.
 See `src/bridge/dispatch_fallback.py`.
 
 Each bot, the default one included, must be a server member that can read its
