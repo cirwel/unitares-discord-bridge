@@ -416,9 +416,17 @@ async def on_ready():
 
     # When a family bot's run on a handoff fails, the default bot is asked for
     # a diagnosis (bridge/dispatch_fallback.py).
-    if event_poller and handoff_config and handoff_ch and handoff_family_chs and bot.user:
+    # Discord answers a history request without this permission with an empty
+    # list, not an error, so such a channel would never show a failure.
+    readable_chs = {
+        family: ch for family, ch in handoff_family_chs.items()
+        if ch.permissions_for(ch.guild.me).read_message_history
+    }
+    for family in sorted(handoff_family_chs.keys() - readable_chs.keys()):
+        log.warning("Failed-run watcher: no Read Message History in the %s channel", family)
+    if event_poller and handoff_config and handoff_ch and readable_chs and bot.user:
         failed_run_watcher = FailedRunWatcher(
-            cache, handoff_config, handoff_ch, handoff_family_chs,
+            cache, handoff_config, handoff_ch, readable_chs,
             self_id=bot.user.id, fetch_thread=bot.fetch_channel,
         )
         await failed_run_watcher.start()

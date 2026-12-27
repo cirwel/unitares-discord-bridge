@@ -19,8 +19,9 @@ It stays out when a person has written in the thread: they are dealing with it.
 Not covered: a run whose bot died without marking the request, and a failed run
 of the default bot itself, which has no one to fall back to.
 
-State is Discord's own history plus one row per request answered, so a restart
-neither forgets a failure nor asks twice. The new text is built from the
+State is Discord's own history plus one row per request, written BEFORE the
+send: a crash in between loses that one diagnosis rather than starting a second
+run. The row is released only when the send is known to have failed. The text is built from the
 repository and PR number in the bridge's own message, validated again.
 """
 
@@ -33,6 +34,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import aiohttp
 import discord
 
 from bridge.cache import BridgeCache
@@ -43,7 +45,6 @@ log = logging.getLogger(__name__)
 
 SWEEP_INTERVAL_SECONDS = 120.0
 LOOKBACK = timedelta(hours=24)
-HISTORY_LIMIT = 200
 
 FAILED_EMOJI = "❌"
 REFUSED_EMOJI = "🚦"
@@ -80,20 +81,23 @@ async def _reacted(message: Any, emoji: str, user_id: int) -> bool:
 
 async def _run_failed(message: Any, user_id: int, fetch_thread: Any) -> bool:
     """True when ``user_id``'s run on ``message`` is known to have failed."""
-    if await _reacted(message, REFUSED_EMOJI, user_id):
-        return True
-    if not await _reacted(message, FAILED_EMOJI, user_id):
+    refused = await _reacted(message, REFUSED_EMOJI, user_id)
+    if not refused and not await _reacted(message, FAILED_EMOJI, user_id):
         return False
-    # A thread started from a message has that message's id.
-    thread = await fetch_thread(message.id)
+    # A thread started from a message has that message's id. A refused request
+    # has none unless a person opened it.
+    try:
+        thread = await fetch_thread(message.id)
+    except discord.NotFound:
+        return refused
     notice = None
-    async for post in thread.history(limit=HISTORY_LIMIT, oldest_first=False):
+    async for post in thread.history(limit=None, oldest_first=False):
         if not post.author.bot:
             return False
         if notice is None and post.author.id == user_id:
             found = _END_NOTICE_RE.findall(post.content or "")
             notice = found[-1] if found else None
-    return notice in _FAILED_NOTICES
+    return refused or notice in _FAILED_NOTICES
 
 
 class FailedRunWatcher:
@@ -142,7 +146,7 @@ class FailedRunWatcher:
             try:
                 messages = [
                     m async for m in channel.history(
-                        limit=HISTORY_LIMIT, after=after, oldest_first=False
+                        limit=None, after=after, oldest_first=False
                     )
                     if m.author.id == self.self_id
                 ]
@@ -160,19 +164,23 @@ class FailedRunWatcher:
         if pr is None:
             return
         key = f"handoff_fallback:{message.id}"
-        if await self.cache.get_kv(key) is not None:
+        if await self.cache.get_kv(key):
             return
         if not await _run_failed(message, user_id, self.fetch_thread):
             return
-        # The nonce makes Discord return the first copy if the bridge dies
-        # between this send and the row below and sends again on restart.
-        sent = await self.default_channel.send(
-            content=fallback_text(*pr, self.config),
-            nonce=f"hf{message.id}",
-            allowed_mentions=discord.AllowedMentions(
-                everyone=False, roles=False, replied_user=False,
-                users=[discord.Object(id=self.config.user_id)],
-            ),
-        )
-        await self.cache.set_kv(key, str(sent.id))
+        await self.cache.set_kv(key, "claimed")
+        try:
+            await self.default_channel.send(
+                content=fallback_text(*pr, self.config),
+                # If a send reported as failed did land, the retry on the next
+                # sweep returns that copy (Discord keeps nonces for minutes).
+                nonce=f"hf{message.id}",
+                allowed_mentions=discord.AllowedMentions(
+                    everyone=False, roles=False, replied_user=False,
+                    users=[discord.Object(id=self.config.user_id)],
+                ),
+            )
+        except (discord.HTTPException, aiohttp.ClientConnectorError):
+            await self.cache.set_kv(key, "")
+            raise
         log.info("Failed-run watcher: %s#%d handed to the default bot for a diagnosis", *pr)
