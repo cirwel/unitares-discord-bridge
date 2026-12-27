@@ -169,18 +169,15 @@ async def test_only_the_bridges_own_requests_count(cache):
 
 
 @pytest.mark.asyncio
-async def test_a_late_notice_and_a_failed_send_are_retried(cache):
+async def test_a_late_notice_is_picked_up_on_a_later_sweep(cache):
     thread = [_post("output only", GEMINI)]
     request = _post(REQUEST, ME, reactions=[("❌", GEMINI)])
     watcher, default, fetch = _watcher(cache, [request], thread)
     await watcher.sweep()
     default.send.assert_not_awaited()
     fetch.return_value = _channel([_post(FAILED, GEMINI)])
-    default.send.side_effect = [_not_found(), NS(id=900)]
     await watcher.sweep()
-    await watcher.sweep()
-    await watcher.sweep()
-    assert default.send.await_count == 2
+    default.send.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -206,10 +203,10 @@ async def test_the_default_bots_own_route_is_not_watched(cache):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [
-    asyncio.CancelledError(), TimeoutError(), ConnectionResetError(),
+    asyncio.CancelledError(), TimeoutError(), ConnectionResetError(), _not_found(),
     discord.DiscordServerError(NS(status=504, reason="Gateway Timeout"), ""),
 ])
-async def test_a_send_that_may_have_landed_is_never_repeated(cache, error):
+async def test_a_send_that_raised_is_never_repeated(cache, error):
     request = _post(REQUEST, ME, reactions=[("❌", GEMINI)])
     watcher, default, _ = _watcher(cache, [request], [_post(FAILED, GEMINI)])
     default.send.side_effect = error
@@ -243,3 +240,12 @@ async def test_start_sweeps_and_stop_ends_the_loop(cache):
     await watcher.stop()
     default.send.assert_awaited_once()
     assert watcher._task.done()
+
+
+@pytest.mark.asyncio
+async def test_refused_mark_on_an_accepted_run_whose_thread_is_gone(cache):
+    request = _post(REQUEST, ME, reactions=[("👀", GEMINI), ("🚦", GEMINI)])
+    watcher, default, fetch = _watcher(cache, [request])
+    fetch.side_effect = _not_found()
+    await watcher.sweep()
+    default.send.assert_not_awaited()

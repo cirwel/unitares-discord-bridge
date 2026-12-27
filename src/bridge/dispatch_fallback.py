@@ -8,8 +8,8 @@ to the default bot.
 
 What counts as failed, from how dispatch_beam marks a request:
 
-* 🚦 from that bot and no thread: refused by its hourly cap, never replayed.
-  (With a thread the run was accepted once, and is judged as below.)
+* 🚦 from that bot, no 👀 and no thread: refused by its hourly cap, never
+  replayed. (Otherwise it was accepted once, and is judged as below.)
 * ❌ from that bot AND its thread's last end notice says the run failed or was
   reaped. ❌ alone is not enough: a run stopped with ``!d stop`` gets one too.
   The notice can trail the reaction, so a ❌ without one is looked at again on
@@ -21,8 +21,8 @@ Not covered: a run whose bot died without marking the request, and a failed run
 of the default bot itself, which has no one to fall back to.
 
 State is Discord's own history plus one row per request, written BEFORE the
-send: a crash in between loses that one diagnosis rather than starting a second
-run. The row is released only when Discord refused the post. The text is built from the
+send and never taken back: a crash or a failed send loses that one diagnosis
+rather than risk a second run. The text is built from the
 repository and PR number in the bridge's own message, validated again.
 """
 
@@ -46,6 +46,7 @@ log = logging.getLogger(__name__)
 SWEEP_INTERVAL_SECONDS = 120.0
 LOOKBACK = timedelta(hours=24)
 
+ACCEPTED_EMOJI = "👀"
 FAILED_EMOJI = "❌"
 REFUSED_EMOJI = "🚦"
 
@@ -89,7 +90,7 @@ async def _run_failed(message: Any, user_id: int, fetch_thread: Any) -> bool:
     try:
         thread = await fetch_thread(message.id)
     except discord.NotFound:
-        return refused
+        return refused and not await _reacted(message, ACCEPTED_EMOJI, user_id)
     if not failed:
         return False  # still running, finished, or taken over by a person
     notice = None
@@ -166,25 +167,18 @@ class FailedRunWatcher:
         if pr is None:
             return
         key = f"handoff_fallback:{message.id}"
-        if await self.cache.get_kv(key):
+        if await self.cache.get_kv(key) is not None:
             return
         if not await _run_failed(message, user_id, self.fetch_thread):
             return
         await self.cache.set_kv(key, "claimed")
-        try:
-            await self.default_channel.send(
-                content=fallback_text(*pr, self.config),
-                # discord.py retries a 5xx itself; the nonce keeps that to one post.
-                nonce=f"hf{message.id}",
-                allowed_mentions=discord.AllowedMentions(
-                    everyone=False, roles=False, replied_user=False,
-                    users=[discord.Object(id=self.config.user_id)],
-                ),
-            )
-        except discord.HTTPException as exc:
-            # Only a refusal (4xx) proves nothing was posted. After a 5xx or a
-            # dropped connection the post may be there, so the claim stays.
-            if exc.status < 500:
-                await self.cache.set_kv(key, "")
-            raise
+        await self.default_channel.send(
+            content=fallback_text(*pr, self.config),
+            # discord.py retries a 5xx itself; the nonce keeps that to one post.
+            nonce=f"hf{message.id}",
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, replied_user=False,
+                users=[discord.Object(id=self.config.user_id)],
+            ),
+        )
         log.info("Failed-run watcher: %s#%d handed to the default bot for a diagnosis", *pr)
