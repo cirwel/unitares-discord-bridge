@@ -187,7 +187,16 @@ free to review. That bot may fix the PR, but only when the Vigil UUID is also
 pinned. An unsigned PR, an unknown model, a family with no route, or a family
 whose bot was not found in its channel at startup goes to the default bot, for a
 diagnosis only. So the default bot's own family needs a route too. A bot that is
-found but offline or out of quota is not detected.
+found but offline is not detected.
+
+**When that bot's run fails** (out of quota, crashed, reaped, or refused by its
+hourly cap), the bridge asks the default bot once for a diagnosis and tells it
+to leave any uncommitted work alone. It checks the last 24 hours of its own
+requests every two minutes. It asks at most once: a crash or failed send loses
+that diagnosis rather than repeating it. It does nothing when the run was stopped with
+`!d stop` or a person has written in the thread. A failed run of the default bot
+has no fallback. The bridge needs Read Message History in each family channel.
+See `src/bridge/dispatch_fallback.py`.
 
 Each bot, the default one included, must be a server member that can read its
 channel when the bridge starts; if that lookup fails, its route is off until
