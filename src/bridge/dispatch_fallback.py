@@ -8,7 +8,8 @@ to the default bot.
 
 What counts as failed, from how dispatch_beam marks a request:
 
-* 🚦 from that bot: refused by its hourly cap, and never replayed.
+* 🚦 without 👀 from that bot: refused by its hourly cap, and never replayed.
+  (With 👀 the run was accepted once, and is judged as below.)
 * ❌ from that bot AND its thread's last end notice says the run failed or was
   reaped. ❌ alone is not enough: a run stopped with ``!d stop`` gets one too.
   The notice can trail the reaction, so a ❌ without one is looked at again on
@@ -46,6 +47,7 @@ log = logging.getLogger(__name__)
 SWEEP_INTERVAL_SECONDS = 120.0
 LOOKBACK = timedelta(hours=24)
 
+ACCEPTED_EMOJI = "👀"
 FAILED_EMOJI = "❌"
 REFUSED_EMOJI = "🚦"
 
@@ -81,7 +83,9 @@ async def _reacted(message: Any, emoji: str, user_id: int) -> bool:
 
 async def _run_failed(message: Any, user_id: int, fetch_thread: Any) -> bool:
     """True when ``user_id``'s run on ``message`` is known to have failed."""
-    refused = await _reacted(message, REFUSED_EMOJI, user_id)
+    refused = await _reacted(message, REFUSED_EMOJI, user_id) and not await _reacted(
+        message, ACCEPTED_EMOJI, user_id
+    )
     if not refused and not await _reacted(message, FAILED_EMOJI, user_id):
         return False
     # A thread started from a message has that message's id. A refused request
@@ -180,6 +184,8 @@ class FailedRunWatcher:
                     users=[discord.Object(id=self.config.user_id)],
                 ),
             )
+        except discord.DiscordServerError:
+            raise  # a 5xx may follow a post that landed: keep the claim
         except (discord.HTTPException, aiohttp.ClientConnectorError):
             await self.cache.set_kv(key, "")
             raise
