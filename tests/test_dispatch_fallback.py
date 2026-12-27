@@ -122,7 +122,7 @@ async def test_reaped_and_refused_runs_count_as_failed(cache):
     await watcher.sweep()
     default.send.assert_awaited_once()
 
-    refused = _post(REQUEST, ME, reactions=[("🚦", GEMINI)], mid=78)
+    refused = _post(REQUEST, ME, reactions=[("🚦", GEMINI), ("👀", PERSON)], mid=78)
     watcher, default, fetch = _watcher(cache, [refused])
     fetch.side_effect = _not_found()
     await watcher.sweep()
@@ -243,8 +243,9 @@ async def test_start_sweeps_and_stop_ends_the_loop(cache):
 
 
 @pytest.mark.asyncio
-async def test_refused_mark_on_an_accepted_run_whose_thread_is_gone(cache):
-    request = _post(REQUEST, ME, reactions=[("👀", GEMINI), ("🚦", GEMINI)])
+@pytest.mark.parametrize("mark", ["👀", "✅", "❌"])
+async def test_refused_mark_on_an_accepted_run_whose_thread_is_gone(cache, mark):
+    request = _post(REQUEST, ME, reactions=[(mark, GEMINI), ("🚦", GEMINI)])
     watcher, default, fetch = _watcher(cache, [request])
     fetch.side_effect = _not_found()
     await watcher.sweep()

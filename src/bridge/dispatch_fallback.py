@@ -8,7 +8,7 @@ to the default bot.
 
 What counts as failed, from how dispatch_beam marks a request:
 
-* 🚦 from that bot, no 👀 and no thread: refused by its hourly cap, never
+* 🚦 as that bot's only mark, and no thread: refused by its hourly cap, never
   replayed. (Otherwise it was accepted once, and is judged as below.)
 * ❌ from that bot AND its thread's last end notice says the run failed or was
   reaped. ❌ alone is not enough: a run stopped with ``!d stop`` gets one too.
@@ -46,7 +46,6 @@ log = logging.getLogger(__name__)
 SWEEP_INTERVAL_SECONDS = 120.0
 LOOKBACK = timedelta(hours=24)
 
-ACCEPTED_EMOJI = "👀"
 FAILED_EMOJI = "❌"
 REFUSED_EMOJI = "🚦"
 
@@ -90,7 +89,8 @@ async def _run_failed(message: Any, user_id: int, fetch_thread: Any) -> bool:
     try:
         thread = await fetch_thread(message.id)
     except discord.NotFound:
-        return refused and not await _reacted(message, ACCEPTED_EMOJI, user_id)
+        others = {str(r.emoji) for r in message.reactions} - {REFUSED_EMOJI}
+        return refused and not any([await _reacted(message, e, user_id) for e in others])
     if not failed:
         return False  # still running, finished, or taken over by a person
     notice = None
