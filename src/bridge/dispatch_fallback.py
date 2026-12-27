@@ -8,8 +8,8 @@ to the default bot.
 
 What counts as failed, from how dispatch_beam marks a request:
 
-* 🚦 without 👀 from that bot: refused by its hourly cap, and never replayed.
-  (With 👀 the run was accepted once, and is judged as below.)
+* 🚦 from that bot and no thread: refused by its hourly cap, never replayed.
+  (With a thread the run was accepted once, and is judged as below.)
 * ❌ from that bot AND its thread's last end notice says the run failed or was
   reaped. ❌ alone is not enough: a run stopped with ``!d stop`` gets one too.
   The notice can trail the reaction, so a ❌ without one is looked at again on
@@ -22,7 +22,7 @@ of the default bot itself, which has no one to fall back to.
 
 State is Discord's own history plus one row per request, written BEFORE the
 send: a crash in between loses that one diagnosis rather than starting a second
-run. The row is released only when the send is known to have failed. The text is built from the
+run. The row is released only when Discord refused the post. The text is built from the
 repository and PR number in the bridge's own message, validated again.
 """
 
@@ -35,7 +35,6 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import aiohttp
 import discord
 
 from bridge.cache import BridgeCache
@@ -47,7 +46,6 @@ log = logging.getLogger(__name__)
 SWEEP_INTERVAL_SECONDS = 120.0
 LOOKBACK = timedelta(hours=24)
 
-ACCEPTED_EMOJI = "👀"
 FAILED_EMOJI = "❌"
 REFUSED_EMOJI = "🚦"
 
@@ -83,17 +81,17 @@ async def _reacted(message: Any, emoji: str, user_id: int) -> bool:
 
 async def _run_failed(message: Any, user_id: int, fetch_thread: Any) -> bool:
     """True when ``user_id``'s run on ``message`` is known to have failed."""
-    refused = await _reacted(message, REFUSED_EMOJI, user_id) and not await _reacted(
-        message, ACCEPTED_EMOJI, user_id
-    )
-    if not refused and not await _reacted(message, FAILED_EMOJI, user_id):
+    refused = await _reacted(message, REFUSED_EMOJI, user_id)
+    failed = await _reacted(message, FAILED_EMOJI, user_id)
+    if not refused and not failed:
         return False
-    # A thread started from a message has that message's id. A refused request
-    # has none unless a person opened it.
+    # A thread started from a message has that message's id.
     try:
         thread = await fetch_thread(message.id)
     except discord.NotFound:
         return refused
+    if not failed:
+        return False  # still running, finished, or taken over by a person
     notice = None
     async for post in thread.history(limit=None, oldest_first=False):
         if not post.author.bot:
@@ -101,7 +99,7 @@ async def _run_failed(message: Any, user_id: int, fetch_thread: Any) -> bool:
         if notice is None and post.author.id == user_id:
             found = _END_NOTICE_RE.findall(post.content or "")
             notice = found[-1] if found else None
-    return refused or notice in _FAILED_NOTICES
+    return notice in _FAILED_NOTICES
 
 
 class FailedRunWatcher:
@@ -176,17 +174,17 @@ class FailedRunWatcher:
         try:
             await self.default_channel.send(
                 content=fallback_text(*pr, self.config),
-                # If a send reported as failed did land, the retry on the next
-                # sweep returns that copy (Discord keeps nonces for minutes).
+                # discord.py retries a 5xx itself; the nonce keeps that to one post.
                 nonce=f"hf{message.id}",
                 allowed_mentions=discord.AllowedMentions(
                     everyone=False, roles=False, replied_user=False,
                     users=[discord.Object(id=self.config.user_id)],
                 ),
             )
-        except discord.DiscordServerError:
-            raise  # a 5xx may follow a post that landed: keep the claim
-        except (discord.HTTPException, aiohttp.ClientConnectorError):
-            await self.cache.set_kv(key, "")
+        except discord.HTTPException as exc:
+            # Only a refusal (4xx) proves nothing was posted. After a 5xx or a
+            # dropped connection the post may be there, so the claim stays.
+            if exc.status < 500:
+                await self.cache.set_kv(key, "")
             raise
         log.info("Failed-run watcher: %s#%d handed to the default bot for a diagnosis", *pr)

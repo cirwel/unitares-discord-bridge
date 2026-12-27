@@ -192,8 +192,8 @@ found but offline is not detected.
 **When that bot's run fails** (out of quota, crashed, reaped, or refused by its
 hourly cap), the bridge asks the default bot once for a diagnosis and tells it
 to leave any uncommitted work alone. It checks the last 24 hours of its own
-requests every two minutes. It asks at most once: a crash mid-send loses that
-diagnosis rather than repeating it. It does nothing when the run was stopped with
+requests every two minutes. It asks at most once: a crash or dropped connection
+mid-send loses that diagnosis rather than repeating it. It does nothing when the run was stopped with
 `!d stop` or a person has written in the thread. A failed run of the default bot
 has no fallback. The bridge needs Read Message History in each family channel.
 See `src/bridge/dispatch_fallback.py`.

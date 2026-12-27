@@ -149,7 +149,8 @@ async def test_quoted_notice_above_the_real_one_does_not_hide_it(cache):
     ([("❌", GEMINI)], [_post(FAILED, GEMINI), _post("hi", PERSON, bot=False)]),
     ([("❌", GEMINI)], [_post(FAILED, GEMINI)] + [_post("x", GEMINI)] * 300
      + [_post("hi", PERSON, bot=False)]),
-    ([("👀", GEMINI), ("🚦", GEMINI)], []),                                      # accepted once: running
+    ([("🚦", GEMINI)], []),                                                      # has a thread: running
+    ([("✅", GEMINI), ("🚦", GEMINI)], [_post("done", GEMINI)]),
     ([("🚦", GEMINI)], [_post("mine", PERSON, bot=False)]),                      # refused, then taken
 ])
 @pytest.mark.asyncio
@@ -205,7 +206,7 @@ async def test_the_default_bots_own_route_is_not_watched(cache):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [
-    asyncio.CancelledError(), TimeoutError(),
+    asyncio.CancelledError(), TimeoutError(), ConnectionResetError(),
     discord.DiscordServerError(NS(status=504, reason="Gateway Timeout"), ""),
 ])
 async def test_a_send_that_may_have_landed_is_never_repeated(cache, error):
